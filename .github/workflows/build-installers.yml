@@ -69,11 +69,17 @@ jobs:
           (cd services/api-gateway && go vet ./... && go test -v ./...)
           (cd services/fusion-engine && go vet ./... && go test -v ./...)
 
+      - name: Cache ONNX Model Weights
+        uses: actions/cache@v4
+        with:
+          path: models/
+          key: onnx-models-${{ hashFiles('scripts/download_models.py') }}
+
       - name: Download ONNX Models & Test AI Workers
         run: |
           python -m pip install --upgrade pip
           pip install numpy onnxruntime opencv-python-headless
-          npm run setup:models
+          python scripts/download_models.py --download
           npm run test:ai
 
       - name: Cross-Check & Unit-Test Rust Watchdog (Linux + Windows Target)
