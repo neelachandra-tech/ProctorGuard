@@ -24,9 +24,16 @@ export interface NativeAuditReport {
   status: string;
 }
 
+export interface NativeProcessAuditReport {
+  total_scanned: number;
+  blacklisted_found: Array<{ pid: number; name: string; category: string }>;
+  status: string;
+}
+
 export interface NativeSystemSecurityState {
   hypervisor: NativeHypervisorStatus;
   driver_audit: NativeAuditReport;
+  process_audit?: NativeProcessAuditReport;
   hook_active: boolean;
   timestamp_ms: number;
 }

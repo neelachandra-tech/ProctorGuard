@@ -17,9 +17,10 @@
     "build:examiner": "npm run build --workspace=apps/examiner-portal",
     "build:installer": "npm run --workspace=apps/desktop-client tauri build",
     "setup:models": "python scripts/download_models.py",
-    "test": "npm run test:backend && npm run test:ai",
-    "test:backend": "powershell -Command \"cd services/api-gateway; go test ./...; cd ../fusion-engine; go test ./...\"",
-    "test:ai": "python services/ai-vision-worker/worker.py && python services/ai-audio-worker/worker.py && python services/ai-nlp-collusion/worker.py"
+    "test": "npm run test:backend && npm run test:ai && npm run test:rust",
+    "test:backend": "python scripts/run_backend_tests.py",
+    "test:ai": "python -m unittest services/test_workers.py -v && python services/ai-vision-worker/worker.py && python services/ai-audio-worker/worker.py && python services/ai-nlp-collusion/worker.py",
+    "test:rust": "python scripts/run_rust_check.py"
   },
   "devDependencies": {
     "typescript": "^5.6.3",

@@ -55,3 +55,22 @@
 .animate-cyber-pulse {
   animation: cyber-pulse 2s infinite ease-in-out;
 }
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.25s ease-out;
+}
+
+.animate-spin-slow {
+  animation: spin 6s linear infinite;
+}

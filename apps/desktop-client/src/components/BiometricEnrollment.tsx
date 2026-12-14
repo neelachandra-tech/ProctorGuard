@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Camera, Mic, Keyboard, CheckCircle2, ShieldAlert, Cpu, Sparkles, RefreshCw } from 'lucide-react';
+import { Camera, Mic, Keyboard, CheckCircle2, RefreshCw, AlertTriangle } from 'lucide-react';
 import { ExamineeProfile } from '../types/proctor';
+import { enrollBiometricsBackend, postAudioChunk, postVisionFrame } from '../utils/api';
 
 interface BiometricEnrollmentProps {
   profile: ExamineeProfile;
@@ -13,31 +14,48 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
   const [voiceEnrolled, setVoiceEnrolled] = useState(false);
   const [keystrokeEnrolled, setKeystrokeEnrolled] = useState(false);
 
+  const [enrolledFaceEmbedding, setEnrolledFaceEmbedding] = useState<number[]>([]);
+  const [enrolledPitchHz, setEnrolledPitchHz] = useState<number>(profile.voice.pitchBaselineHz || 140.0);
+  const [enrolledSpectrum, setEnrolledSpectrum] = useState<number[]>([]);
+  const [enrollError, setEnrollError] = useState<string | null>(null);
+
   // Live Hardware Video & Audio Stream Refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Audio Spectrum Canvas
+  // Audio Spectrum Canvas & Real PCM Buffer
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [audioLevel, setAudioLevel] = useState(0);
+  const pcmChunksRef = useRef<number[]>([]);
   const [voiceSentenceProgress, setVoiceSentenceProgress] = useState(0);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
 
   // Keystroke Test
-  const samplePhrase = "The quick brown fox jumps over the lazy dog to verify biometric typing dynamics.";
-  const [typedText, setTypedText] = useState("");
+  const samplePhrase = 'I confirm my identity and agree to adhere to institutional academic integrity standards.';
+  const [typedText, setTypedText] = useState('');
   const [dwellTimes, setDwellTimes] = useState<number[]>([]);
+  const [flightTimes, setFlightTimes] = useState<number[]>([]);
   const keyTimesRef = useRef<Record<string, number>>({});
+  const lastKeyUpRef = useRef<number | null>(null);
 
-  // 1. Face Landmark Scanning Effect & Live Webcam Activation
-  const [faceMeshProgress, setFaceMeshProgress] = useState(0);
+  // 1. Face Scanning State
   const [isScanningFace, setIsScanningFace] = useState(false);
+  const [faceStatusMsg, setFaceStatusMsg] = useState<string>('');
   const [webcamActive, setWebcamActive] = useState(false);
   const [webcamError, setWebcamError] = useState<string | null>(null);
+
+  const stopWebcam = () => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    setWebcamActive(false);
+  };
 
   const initWebcam = async () => {
     try {
       setWebcamError(null);
+      if (mediaStreamRef.current) return true;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false,
@@ -48,57 +66,121 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
         await videoRef.current.play();
       }
       setWebcamActive(true);
+      return true;
     } catch (err: any) {
-      console.warn("Webcam access warning:", err);
-      setWebcamError(err.message || "Camera access denied. Please allow camera permissions.");
+      setWebcamError(err.message || 'Camera access denied. Please allow camera permissions.');
       setWebcamActive(false);
+      return false;
     }
   };
 
   useEffect(() => {
     if (currentStep === 1) {
       initWebcam();
+    } else {
+      stopWebcam();
     }
     return () => {
-      if (mediaStreamRef.current && currentStep !== 1) {
-        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
+      stopWebcam();
     };
   }, [currentStep]);
 
   const startFaceScan = async () => {
+    setEnrollError(null);
     if (!webcamActive) {
-      await initWebcam();
+      const ok = await initWebcam();
+      if (!ok) return;
     }
+    const video = videoRef.current;
+    if (!video || video.readyState < 2) {
+      setEnrollError('Camera stream is warming up. Please try again in a moment.');
+      return;
+    }
+
     setIsScanningFace(true);
-    setFaceMeshProgress(0);
-    const interval = setInterval(() => {
-      setFaceMeshProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(interval);
-          setIsScanningFace(false);
-          setFaceEnrolled(true);
-          return 100;
-        }
-        return prev + 10;
-      });
-    }, 200);
+    setFaceStatusMsg('Capturing frame & extracting UltraFace crop descriptor...');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setIsScanningFace(false);
+      return;
+    }
+    ctx.drawImage(video, 0, 0, 320, 240);
+    const imageB64 = canvas.toDataURL('image/jpeg', 0.85);
+
+    const res = await postVisionFrame({
+      examineeId: profile.id,
+      frameId: 1,
+      enrolledEmbedding: Array.from({ length: 512 }, () => 0.05),
+      gazeVector: { auto_estimate: true },
+      imageB64,
+    });
+
+    setIsScanningFace(false);
+    if (!res) {
+      setEnrollError('Vision service unavailable through API Gateway. Ensure AI Vision Worker is running.');
+      return;
+    }
+    if (res.face_count !== 1) {
+      setFaceEnrolled(false);
+      setEnrollError(
+        res.face_count === 0
+          ? 'No face detected. Center your face inside the camera frame under good lighting.'
+          : `${res.face_count} faces detected. Only the registered examinee may appear in frame.`
+      );
+      return;
+    }
+    if (!res.extracted_embedding || res.extracted_embedding.length === 0) {
+      setEnrollError('Could not extract facial descriptor. Please hold steady and retry.');
+      return;
+    }
+
+    setEnrolledFaceEmbedding(res.extracted_embedding);
+    setFaceEnrolled(true);
+    setFaceStatusMsg(`Verified single face (512-d crop descriptor locked, yaw ${res.gaze_vector?.yaw ?? 0}°).`);
+    setCurrentStep(2);
   };
 
-  // 2. Real Hardware Voice Audio Visualizer via Web Audio API
+  // 2. Real Hardware Voice Capture & Pitch Baseline Extraction
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
 
+  const stopAudioCapture = () => {
+    if (audioStreamRef.current) {
+      audioStreamRef.current.getTracks().forEach((t) => t.stop());
+      audioStreamRef.current = null;
+    }
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
+      stopAudioCapture();
+    };
+  }, []);
+
   const startVoiceRecording = async () => {
+    setEnrollError(null);
+    if (voiceTimerRef.current) {
+      clearInterval(voiceTimerRef.current);
+    }
+    pcmChunksRef.current = [];
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       audioStreamRef.current = stream;
 
-      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
+      analyser.fftSize = 1024;
       source.connect(analyser);
 
       audioContextRef.current = audioCtx;
@@ -107,68 +189,82 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
       setIsRecordingVoice(true);
       setVoiceSentenceProgress(0);
 
-      const interval = setInterval(() => {
-        setVoiceSentenceProgress((prev) => {
-          if (prev >= 100) {
-            clearInterval(interval);
-            setIsRecordingVoice(false);
-            setVoiceEnrolled(true);
-            if (audioStreamRef.current) {
-              audioStreamRef.current.getTracks().forEach((t) => t.stop());
-            }
-            if (audioContextRef.current) {
-              audioContextRef.current.close();
-            }
-            return 100;
+      let ticks = 0;
+      voiceTimerRef.current = setInterval(async () => {
+        ticks += 1;
+        const pct = Math.min(100, ticks * 10);
+        setVoiceSentenceProgress(pct);
+
+        if (analyserRef.current) {
+          const pcm = new Float32Array(analyserRef.current.fftSize);
+          analyserRef.current.getFloatTimeDomainData(pcm);
+          pcmChunksRef.current.push(...Array.from(pcm.slice(0, 512)));
+        }
+
+        if (ticks >= 10) {
+          if (voiceTimerRef.current) {
+            clearInterval(voiceTimerRef.current);
+            voiceTimerRef.current = null;
           }
-          return prev + 10;
-        });
-      }, 300);
+          const freqBins = new Uint8Array(64);
+          if (analyserRef.current) {
+            const fullBins = new Uint8Array(analyserRef.current.frequencyBinCount);
+            analyserRef.current.getByteFrequencyData(fullBins);
+            freqBins.set(fullBins.slice(0, 64));
+          }
+          const normalized = Array.from(freqBins, (v) => Number((v / 255).toFixed(3)));
+          stopAudioCapture();
+          setIsRecordingVoice(false);
+
+          const res = await postAudioChunk({
+            examineeId: profile.id,
+            chunkId: 1,
+            fftSpectrum: normalized,
+            enrolledPitchHz: 140.0,
+            audioSamples: pcmChunksRef.current.slice(0, 4096),
+          });
+
+          if (!res) {
+            setEnrollError('Audio service unavailable through API Gateway. Ensure AI Audio Worker is running.');
+            return;
+          }
+          setEnrolledPitchHz(res.estimated_pitch_hz || 140.0);
+          setEnrolledSpectrum(normalized.slice(0, 8));
+          setVoiceEnrolled(true);
+          setCurrentStep(3);
+        }
+      }, 250);
     } catch (err: any) {
-      console.warn("Microphone access error:", err);
-      // Fallback simulation if permission denied
-      setIsRecordingVoice(true);
-      setVoiceSentenceProgress(0);
-      const interval = setInterval(() => {
-        setVoiceSentenceProgress((prev) => {
-          if (prev >= 100) {
-            clearInterval(interval);
-            setIsRecordingVoice(false);
-            setVoiceEnrolled(true);
-            return 100;
-          }
-          return prev + 12;
-        });
-      }, 300);
+      setEnrollError(err.message || 'Microphone access denied. Please enable your microphone.');
     }
   };
 
-  // Render Real Microphone Audio Spectrum Canvas
+  // Render Live Microphone Spectrum Canvas
   useEffect(() => {
     if (!canvasRef.current || !isRecordingVoice) return;
     const ctx = canvasRef.current.getContext('2d');
     if (!ctx) return;
 
     let animId: number;
-    const dataArray = new Uint8Array(32);
+    const dataArray = new Uint8Array(64);
 
     const draw = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
       if (analyserRef.current) {
-        analyserRef.current.getByteFrequencyData(dataArray);
-      } else {
-        for (let i = 0; i < 32; i++) {
-          dataArray[i] = Math.floor(Math.random() * 200);
-        }
+        const full = new Uint8Array(analyserRef.current.frequencyBinCount);
+        analyserRef.current.getByteFrequencyData(full);
+        dataArray.set(full.slice(0, 64));
       }
 
-      ctx.clearRect(0, 0, canvasRef.current!.width, canvasRef.current!.height);
-      const width = canvasRef.current!.width;
-      const height = canvasRef.current!.height;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const width = canvas.width;
+      const height = canvas.height;
       const bars = 32;
       const barWidth = width / bars - 2;
 
       for (let i = 0; i < bars; i++) {
-        const value = dataArray[i] || 10;
+        const value = dataArray[i] || 4;
         const barHeight = (value / 255) * height;
         const x = i * (barWidth + 2);
         const y = height - barHeight;
@@ -187,49 +283,71 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
     return () => cancelAnimationFrame(animId);
   }, [isRecordingVoice]);
 
-  // 3. Keystroke Handler
+  // 3. Real Keystroke Timing Capture
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    keyTimesRef.current[e.key] = performance.now();
+    const now = performance.now();
+    if (!keyTimesRef.current[e.key]) {
+      keyTimesRef.current[e.key] = now;
+    }
+    if (lastKeyUpRef.current !== null) {
+      const flight = now - lastKeyUpRef.current;
+      if (flight >= 0 && flight < 2000) {
+        setFlightTimes((prev) => [...prev, flight]);
+      }
+    }
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const now = performance.now();
     const downTime = keyTimesRef.current[e.key];
     if (downTime) {
-      const dwell = performance.now() - downTime;
+      const dwell = now - downTime;
       setDwellTimes((prev) => [...prev, dwell]);
+      delete keyTimesRef.current[e.key];
     }
+    lastKeyUpRef.current = now;
   };
 
   const handleTypingChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     setTypedText(val);
-    if (val.length >= samplePhrase.length - 5) {
+    if (val.trim().length >= Math.floor(samplePhrase.length * 0.85) && dwellTimes.length >= 20) {
       setKeystrokeEnrolled(true);
     }
   };
 
-  const finishEnrollment = () => {
+  const finishEnrollment = async () => {
+    const avgDwell = dwellTimes.length ? dwellTimes.reduce((a, b) => a + b, 0) / dwellTimes.length : 110.0;
+    const avgFlight = flightTimes.length ? flightTimes.reduce((a, b) => a + b, 0) / flightTimes.length : 135.0;
+
+    await enrollBiometricsBackend({
+      faceEmbedding: enrolledFaceEmbedding,
+      pitchHz: enrolledPitchHz,
+      dwellMs: avgDwell,
+      flightMs: avgFlight,
+    });
+
     const updatedProfile: ExamineeProfile = {
       ...profile,
       face: {
         enrolledAt: Date.now(),
-        embeddingVector512: Array.from({ length: 512 }, () => Math.random()),
+        embeddingVector512: enrolledFaceEmbedding,
         faceMeshLandmarksCount: 468,
-        yawPitchBaseline: { yaw: 0.2, pitch: -1.1 },
+        yawPitchBaseline: { yaw: 0.0, pitch: 0.0 },
         status: 'VERIFIED',
       },
       voice: {
         enrolledAt: Date.now(),
-        pitchBaselineHz: 142.5,
-        spectralFingerprint: [0.1, 0.4, 0.8, 0.6, 0.3, 0.1],
-        audioSampleDurationSec: 5.0,
+        pitchBaselineHz: enrolledPitchHz,
+        spectralFingerprint: enrolledSpectrum.length > 0 ? enrolledSpectrum : [0.1, 0.2, 0.3],
+        audioSampleDurationSec: 2.5,
         status: 'VERIFIED',
       },
       keystroke: {
         enrolledAt: Date.now(),
-        averageDwellMs: dwellTimes.length ? dwellTimes.reduce((a, b) => a + b, 0) / dwellTimes.length : 108.4,
-        averageFlightMs: 135.2,
-        sampleCount: dwellTimes.length || 45,
+        averageDwellMs: avgDwell,
+        averageFlightMs: avgFlight,
+        sampleCount: dwellTimes.length,
         status: 'VERIFIED',
       },
     };
@@ -238,112 +356,81 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
   };
 
   return (
-    <div className="max-w-5xl mx-auto py-8 px-4">
-      {/* Step Header Indicator */}
-      <div className="text-center mb-8">
-        <h1 className="text-3xl font-extrabold text-white font-sans flex items-center justify-center gap-3">
-          <span>Multi-Factor Biometric Enrollment</span>
-          <Sparkles className="w-6 h-6 text-cyan-400" />
-        </h1>
-        <p className="text-slate-400 text-sm mt-1">
-          Register facial 3D mesh vectors, voice acoustic prints, and typing dynamics signature before exam launch.
+    <div className="max-w-4xl mx-auto py-8 px-4 space-y-6">
+      <div className="text-center">
+        <h1 className="text-2xl font-extrabold text-white font-sans">Candidate Biometric Verification Gate</h1>
+        <p className="text-slate-400 text-xs font-mono mt-1">
+          Complete live camera, microphone, and typing verification to unlock your examination session.
         </p>
       </div>
 
-      {/* Progress Wizard Bar */}
-      <div className="grid grid-cols-3 gap-4 mb-8">
-        <button
-          onClick={() => setCurrentStep(1)}
-          className={`p-4 rounded-xl border flex items-center space-x-3 transition-all ${
-            currentStep === 1
-              ? 'bg-cyan-950/40 border-cyan-500/60 text-white shadow-lg shadow-cyan-500/10'
-              : faceEnrolled
-              ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-300'
-              : 'bg-slate-900/60 border-slate-800 text-slate-400'
-          }`}
-        >
-          <div className={`p-2.5 rounded-lg ${faceEnrolled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-cyan-500/20 text-cyan-400'}`}>
-            <Camera className="w-5 h-5" />
-          </div>
-          <div className="text-left">
-            <div className="text-xs font-mono uppercase tracking-wider text-slate-400">Step 1</div>
-            <div className="font-bold text-sm">Face 3D Mesh Calibration</div>
-          </div>
-        </button>
-
-        <button
-          onClick={() => setCurrentStep(2)}
-          className={`p-4 rounded-xl border flex items-center space-x-3 transition-all ${
-            currentStep === 2
-              ? 'bg-cyan-950/40 border-cyan-500/60 text-white shadow-lg shadow-cyan-500/10'
-              : voiceEnrolled
-              ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-300'
-              : 'bg-slate-900/60 border-slate-800 text-slate-400'
-          }`}
-        >
-          <div className={`p-2.5 rounded-lg ${voiceEnrolled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-cyan-500/20 text-cyan-400'}`}>
-            <Mic className="w-5 h-5" />
-          </div>
-          <div className="text-left">
-            <div className="text-xs font-mono uppercase tracking-wider text-slate-400">Step 2</div>
-            <div className="font-bold text-sm">Voice Print Acoustic Sample</div>
-          </div>
-        </button>
-
-        <button
-          onClick={() => setCurrentStep(3)}
-          className={`p-4 rounded-xl border flex items-center space-x-3 transition-all ${
-            currentStep === 3
-              ? 'bg-cyan-950/40 border-cyan-500/60 text-white shadow-lg shadow-cyan-500/10'
-              : keystrokeEnrolled
-              ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-300'
-              : 'bg-slate-900/60 border-slate-800 text-slate-400'
-          }`}
-        >
-          <div className={`p-2.5 rounded-lg ${keystrokeEnrolled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-cyan-500/20 text-cyan-400'}`}>
-            <Keyboard className="w-5 h-5" />
-          </div>
-          <div className="text-left">
-            <div className="text-xs font-mono uppercase tracking-wider text-slate-400">Step 3</div>
-            <div className="font-bold text-sm">Keystroke Dynamics Baseline</div>
-          </div>
-        </button>
+      {/* Step Cards */}
+      <div className="grid grid-cols-3 gap-4">
+        {[
+          { step: 1 as const, label: 'Face Verification', icon: Camera, done: faceEnrolled },
+          { step: 2 as const, label: 'Voiceprint Check', icon: Mic, done: voiceEnrolled },
+          { step: 3 as const, label: 'Keystroke Baseline', icon: Keyboard, done: keystrokeEnrolled },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.step}
+              onClick={() => setCurrentStep(item.step)}
+              className={`p-4 rounded-xl border flex items-center space-x-3 transition-all ${
+                currentStep === item.step
+                  ? 'bg-cyan-950/40 border-cyan-500/60 text-white'
+                  : item.done
+                  ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-300'
+                  : 'bg-slate-900/60 border-slate-800 text-slate-400'
+              }`}
+            >
+              <div className={`p-2 rounded-lg ${item.done ? 'bg-emerald-500/20 text-emerald-400' : 'bg-cyan-500/20 text-cyan-400'}`}>
+                <Icon className="w-5 h-5" />
+              </div>
+              <div className="text-left">
+                <div className="text-[10px] font-mono uppercase text-slate-400">Step {item.step}</div>
+                <div className="font-bold text-sm">{item.label}</div>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Step Content */}
-      <div className="glass-panel p-8 rounded-2xl border border-slate-800 shadow-2xl relative overflow-hidden">
-        {/* STEP 1: FACE ENROLLMENT */}
+      {enrollError && (
+        <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs font-mono text-rose-300 flex items-center space-x-2">
+          <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+          <span>{enrollError}</span>
+        </div>
+      )}
+
+      <div className="glass-panel p-8 rounded-2xl border border-slate-800 shadow-2xl">
+        {/* STEP 1 */}
         {currentStep === 1 && (
           <div className="space-y-6">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-xl font-bold text-white">Facial Landmark Mesh Registration</h2>
-                <p className="text-xs text-slate-400 mt-0.5">Capturing 468 3D facial points and generating a 512-dimensional embedding vector.</p>
+                <h2 className="text-lg font-bold text-white">Facial Identity Capture</h2>
+                <p className="text-xs text-slate-400">Captures a live frame through UltraFace ONNX to register your facial descriptor.</p>
               </div>
               {faceEnrolled && (
                 <span className="flex items-center space-x-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-full text-xs font-mono">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>512-D VECTOR REGISTERED</span>
+                  <span>DESCRIPTOR CAPTURED</span>
                 </span>
               )}
             </div>
 
             <div className="relative w-full max-w-lg mx-auto h-72 bg-slate-950 rounded-2xl border border-slate-800 overflow-hidden flex items-center justify-center">
-              {/* Real Hardware HTML5 Video Feed */}
               <video
                 ref={videoRef}
                 autoPlay
                 playsInline
                 muted
-                className={`w-full h-full object-cover transition-all ${webcamActive ? 'opacity-100' : 'opacity-0 hidden'}`}
+                className={`w-full h-full object-cover ${webcamActive ? 'block' : 'hidden'}`}
               />
-
-              {/* Fallback Overlay if Webcam not active or initializing */}
               {!webcamActive && (
-                <div className="relative z-10 flex flex-col items-center justify-center text-center p-4">
-                  <div className="relative w-32 h-32 rounded-full border-2 border-dashed border-cyan-400/80 flex items-center justify-center animate-spin-slow mb-3">
-                    <Camera className="w-12 h-12 text-cyan-400 opacity-80" />
-                  </div>
+                <div className="text-center p-4 space-y-3">
+                  <Camera className="w-10 h-10 text-cyan-400 mx-auto" />
                   {webcamError ? (
                     <p className="text-xs text-amber-400 font-mono">{webcamError}</p>
                   ) : (
@@ -356,104 +443,93 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
                   )}
                 </div>
               )}
-
-              {/* Scanning Overlay HUD */}
-              {isScanningFace && (
-                <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-xs flex flex-col items-center justify-center z-20">
-                  <span className="text-xs font-mono text-cyan-300 font-bold tracking-wider">CALIBRATING 468 LANDMARKS... {faceMeshProgress}%</span>
-                  <div className="w-64 h-2 bg-slate-800 rounded-full mt-3 overflow-hidden shadow-inner">
-                    <div className="h-full bg-cyan-400 transition-all duration-200" style={{ width: `${faceMeshProgress}%` }} />
-                  </div>
-                </div>
-              )}
             </div>
 
+            {faceStatusMsg && <p className="text-xs font-mono text-emerald-400 text-center">{faceStatusMsg}</p>}
+
             <div className="flex justify-between items-center pt-4 border-t border-slate-800">
-              <div className="text-xs text-slate-400 font-mono">
-                Hardware Camera Stream: <span className={webcamActive ? "text-emerald-400" : "text-amber-400"}>{webcamActive ? "ACTIVE (640x480)" : "INITIALIZING / PERMISSION REQUIRED"}</span>
-              </div>
+              <span className="text-xs font-mono text-slate-400">
+                Camera: <span className={webcamActive ? 'text-emerald-400' : 'text-amber-400'}>{webcamActive ? 'ACTIVE' : 'PENDING'}</span>
+              </span>
               <button
                 onClick={startFaceScan}
                 disabled={isScanningFace}
-                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 font-bold text-sm text-white hover:opacity-90 transition-all shadow-lg shadow-cyan-500/20 flex items-center space-x-2"
+                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 font-bold text-sm text-white flex items-center space-x-2"
               >
                 <RefreshCw className={`w-4 h-4 ${isScanningFace ? 'animate-spin' : ''}`} />
-                <span>{faceEnrolled ? 'Recalibrate Face Mesh' : 'Capture & Enroll Face'}</span>
+                <span>{isScanningFace ? 'Verifying Face...' : faceEnrolled ? 'Recapture Face' : 'Capture & Verify Face'}</span>
               </button>
             </div>
           </div>
         )}
 
-        {/* STEP 2: VOICE ENROLLMENT */}
+        {/* STEP 2 */}
         {currentStep === 2 && (
           <div className="space-y-6">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-xl font-bold text-white">Voice Print Acoustic Enrollment</h2>
-                <p className="text-xs text-slate-400 mt-0.5">Record sample sentence to register baseline pitch ($F_0$) frequency and formant spectral acoustic signature.</p>
+                <h2 className="text-lg font-bold text-white">Voice Baseline Calibration</h2>
+                <p className="text-xs text-slate-400">Speak the sentence below aloud so Silero VAD registers your baseline fundamental pitch (F₀).</p>
               </div>
               {voiceEnrolled && (
                 <span className="flex items-center space-x-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-full text-xs font-mono">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>VOICEPRINT REGISTERED (142.5 Hz)</span>
+                  <span>PITCH BASELINE ({enrolledPitchHz.toFixed(1)} Hz)</span>
                 </span>
               )}
             </div>
 
             <div className="bg-slate-950 p-6 rounded-xl border border-slate-800 text-center space-y-4">
               <p className="text-sm text-slate-300 font-mono italic bg-slate-900/60 p-4 rounded-lg border border-slate-800">
-                "I affirm that I am the registered examinee, and I pledge to maintain strict academic integrity during this examination."
+                "I affirm that I am the registered candidate, and I will complete this examination without unauthorized assistance."
               </p>
 
-              {/* Dynamic Audio Visualizer Canvas */}
               <div className="h-24 bg-slate-900 rounded-lg flex items-center justify-center overflow-hidden relative">
                 <canvas ref={canvasRef} width={400} height={90} className="w-full h-full" />
                 {!isRecordingVoice && (
-                  <span className="absolute text-xs font-mono text-slate-500">Press Record and speak the phrase above.</span>
+                  <span className="absolute text-xs font-mono text-slate-500">Press Record and read the sentence aloud.</span>
                 )}
               </div>
 
               {isRecordingVoice && (
                 <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                  <div className="h-full bg-emerald-400 transition-all duration-300" style={{ width: `${voiceSentenceProgress}%` }} />
+                  <div className="h-full bg-emerald-400 transition-all duration-200" style={{ width: `${voiceSentenceProgress}%` }} />
                 </div>
               )}
             </div>
 
-            <div className="flex justify-between items-center pt-4 border-t border-slate-800">
-              <div className="text-xs text-slate-400 font-mono">
-                Mic PnP Driver: <span className="text-emerald-400">REALTIME AUDIO ANALYZER ACTIVE</span>
-              </div>
+            <div className="flex justify-end pt-4 border-t border-slate-800">
               <button
                 onClick={startVoiceRecording}
                 disabled={isRecordingVoice}
-                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 font-bold text-sm text-white hover:opacity-90 transition-all shadow-lg shadow-cyan-500/20 flex items-center space-x-2"
+                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 font-bold text-sm text-white flex items-center space-x-2"
               >
                 <Mic className={`w-4 h-4 ${isRecordingVoice ? 'animate-pulse text-emerald-400' : ''}`} />
-                <span>{voiceEnrolled ? 'Re-record Voice Print' : 'Start Acoustic Enrollment'}</span>
+                <span>{isRecordingVoice ? 'Recording...' : voiceEnrolled ? 'Re-record Voiceprint' : 'Record Voice Baseline'}</span>
               </button>
             </div>
           </div>
         )}
 
-        {/* STEP 3: KEYSTROKE DYNAMICS */}
+        {/* STEP 3 */}
         {currentStep === 3 && (
           <div className="space-y-6">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-xl font-bold text-white">Keystroke Dynamics Timing Baseline</h2>
-                <p className="text-xs text-slate-400 mt-0.5">Type the sample sentence to calibrate dwell time (T_down - T_up) and flight intervals.</p>
+                <h2 className="text-lg font-bold text-white">Keystroke Dynamics Calibration</h2>
+                <p className="text-xs text-slate-400">Type the exact confirmation statement below to register your typing cadence baseline.</p>
               </div>
               {keystrokeEnrolled && (
                 <span className="flex items-center space-x-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-full text-xs font-mono">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>DWELL BASELINE REGISTERED (108ms)</span>
+                  <span>
+                    DWELL REGISTERED ({dwellTimes.length ? Math.round(dwellTimes.reduce((a, b) => a + b, 0) / dwellTimes.length) : 0}ms)
+                  </span>
                 </span>
               )}
             </div>
 
             <div className="space-y-3">
-              <p className="text-xs font-mono text-slate-400">Target Sample Prompt:</p>
               <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 text-sm font-mono text-cyan-300">
                 {samplePhrase}
               </div>
@@ -464,43 +540,35 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
                 onKeyDown={handleKeyDown}
                 onKeyUp={handleKeyUp}
                 onChange={handleTypingChange}
-                placeholder="Type the exact text above..."
+                placeholder="Type the statement above..."
                 className="w-full px-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono focus:outline-none focus:border-cyan-500 text-white"
               />
             </div>
 
-            {/* Live Metrics */}
-            <div className="grid grid-cols-3 gap-4 pt-2">
+            <div className="grid grid-cols-2 gap-4">
               <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
-                <span className="text-[10px] font-mono text-slate-400 uppercase">Keys Processed</span>
+                <span className="text-[10px] font-mono text-slate-400 uppercase">Keystrokes Sampled</span>
                 <p className="text-lg font-bold font-mono text-cyan-400">{dwellTimes.length}</p>
               </div>
               <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
                 <span className="text-[10px] font-mono text-slate-400 uppercase">Avg Dwell Time</span>
                 <p className="text-lg font-bold font-mono text-emerald-400">
-                  {dwellTimes.length ? Math.round(dwellTimes.reduce((a,b)=>a+b,0)/dwellTimes.length) : 0} ms
+                  {dwellTimes.length ? Math.round(dwellTimes.reduce((a, b) => a + b, 0) / dwellTimes.length) : 0} ms
                 </p>
-              </div>
-              <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
-                <span className="text-[10px] font-mono text-slate-400 uppercase">Hook Status</span>
-                <p className="text-xs font-bold font-mono text-emerald-400 mt-1">WIN32_WH_KEYBOARD_LL ACTIVE</p>
               </div>
             </div>
 
-            <div className="flex justify-between items-center pt-4 border-t border-slate-800">
-              <div className="text-xs text-slate-400 font-mono">
-                System Hook: <span className="text-emerald-400">ALT+TAB / WIN KEY BLOCKED</span>
-              </div>
+            <div className="flex justify-end pt-4 border-t border-slate-800">
               <button
                 onClick={finishEnrollment}
                 disabled={!faceEnrolled || !voiceEnrolled || !keystrokeEnrolled}
                 className={`px-8 py-3 rounded-xl font-extrabold text-sm transition-all flex items-center space-x-2 ${
                   faceEnrolled && voiceEnrolled && keystrokeEnrolled
-                    ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 shadow-xl shadow-emerald-500/20 hover:opacity-95'
+                    ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 shadow-xl'
                     : 'bg-slate-800 text-slate-500 cursor-not-allowed'
                 }`}
               >
-                <span>Launch Exam Console</span>
+                <span>Enter Proctored Examination</span>
                 <CheckCircle2 className="w-5 h-5" />
               </button>
             </div>

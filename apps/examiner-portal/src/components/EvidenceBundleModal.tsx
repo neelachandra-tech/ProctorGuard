@@ -1,21 +1,64 @@
-import React, { useState } from 'react';
-import { X, ShieldAlert, FileText, Download, Flame, Activity, Hash, Eye, Mic, Keyboard, CheckCircle } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { X, ShieldAlert, FileText, Download, Flame, Activity, Hash, Eye, Mic, Keyboard, Video } from 'lucide-react';
 import { EvidenceBundle } from '../types/proctor';
 import { submitIntervention } from '../utils/api';
 
 interface EvidenceBundleModalProps {
   bundle: EvidenceBundle | null;
+  livekitToken?: string;
+  examinerId?: string;
   onClose: () => void;
 }
 
-export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle, onClose }) => {
-  if (!bundle) return null;
-
+export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
+  bundle,
+  livekitToken,
+  examinerId = 'PR-809',
+  onClose,
+}) => {
   const [decision, setDecision] = useState<'NONE' | 'APPROVED' | 'INTERVIEW' | 'INVALIDATED'>('NONE');
   const [interventionStatus, setInterventionStatus] = useState<string>('');
+  const [interventionError, setInterventionError] = useState<boolean>(false);
+  const [liveFeedConnected, setLiveFeedConnected] = useState<boolean>(false);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    setDecision('NONE');
+    setInterventionStatus('');
+    setInterventionError(false);
+    setLiveFeedConnected(false);
+
+    if (!bundle || !livekitToken) return;
+    let active = true;
+    let roomInstance: { disconnect: () => Promise<void> } | null = null;
+
+    import('livekit-client')
+      .then(({ Room, RoomEvent, Track }) => {
+        if (!active) return;
+        const room = new Room();
+        roomInstance = room;
+        room.on(RoomEvent.TrackSubscribed, (track) => {
+          if (!active || track.kind !== Track.Kind.Video || !remoteVideoRef.current) return;
+          track.attach(remoteVideoRef.current);
+          setLiveFeedConnected(true);
+        });
+        return room.connect('ws://localhost:7880', livekitToken);
+      })
+      .catch(() => {
+        if (active) setLiveFeedConnected(false);
+      });
+
+    return () => {
+      active = false;
+      roomInstance?.disconnect().catch(() => {});
+    };
+  }, [bundle?.sessionID, livekitToken]);
+
+  if (!bundle) return null;
 
   const handleDecision = async (dec: 'APPROVED' | 'INTERVIEW' | 'INVALIDATED') => {
     setDecision(dec);
+    setInterventionError(false);
     const actionMap = {
       APPROVED: 'WARN' as const,
       INTERVIEW: 'PAUSE' as const,
@@ -23,11 +66,52 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
     };
     const action = actionMap[dec];
     const reason = `Examiner action: ${dec} on evidence bundle inspection`;
-    const ok = await submitIntervention(bundle.sessionID, action, reason);
+    const ok = await submitIntervention(bundle.sessionID, action, reason, examinerId);
     if (ok) {
       setInterventionStatus(`Intervention ${action} dispatched to Fusion Engine`);
+    } else {
+      setInterventionError(true);
+      setInterventionStatus(`Dispatch failed (session ${bundle.sessionID} or Gateway unavailable)`);
     }
   };
+
+  const handleExportBundle = () => {
+    const payload = {
+      ...bundle,
+      examinerDecision: decision,
+      exportedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ProctorGuard_Evidence_${bundle.examineeId}_${bundle.sessionID}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const keystrokePts = bundle.keystrokeGraphPoints.length > 0
+    ? bundle.keystrokeGraphPoints
+    : [{ time: 0, dwellMs: 110, flightMs: 140, isAnomaly: false }];
+  const maxFlight = Math.max(...keystrokePts.map((p) => p.flightMs), 150);
+  const polylinePoints = keystrokePts
+    .map((pt, idx) => {
+      const x = keystrokePts.length === 1 ? 50 : Math.round((idx / (keystrokePts.length - 1)) * 100);
+      const y = Math.max(6, Math.min(44, Math.round(44 - (pt.flightMs / maxFlight) * 36)));
+      return `${x},${y}`;
+    })
+    .join(' ');
+  const hasKeystrokeAnomaly = keystrokePts.some((p) => p.isAnomaly);
+  const gazeTotal = bundle.gazeHeatmapData.reduce((sum, pt) => sum + pt.count, 0) || 1;
+  const offscreenGazeCount = bundle.gazeHeatmapData
+    .filter((pt) => pt.x < 35 || pt.x > 65 || pt.y < 30 || pt.y > 70)
+    .reduce((sum, pt) => sum + pt.count, 0);
+  const offscreenGazePct = ((offscreenGazeCount / gazeTotal) * 100).toFixed(1);
+  const audioPeak = bundle.audioSpectrumData.reduce(
+    (best, pt) => (pt.dB > best.dB ? pt : best),
+    bundle.audioSpectrumData[0] || { freqHz: 500, dB: -24 }
+  );
+  const hasAudioFlag = bundle.events.some((ev) => ev.type === 'AUDIO_WHISPER' || ev.type === 'SECOND_SPEAKER');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md overflow-y-auto">
@@ -41,7 +125,15 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
             <div>
               <div className="flex items-center space-x-2">
                 <h2 className="text-xl font-bold text-white">Violation Evidence Bundle</h2>
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40">
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-bold border ${
+                    bundle.overallThreatLevel === 'CRITICAL'
+                      ? 'bg-rose-500/20 text-rose-400 border-rose-500/40'
+                      : bundle.overallThreatLevel === 'SUSPICIOUS'
+                      ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+                      : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                  }`}
+                >
                   {bundle.overallThreatLevel} THREAT
                 </span>
               </div>
@@ -58,7 +150,26 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
 
         {/* Content Body */}
         <div className="p-6 space-y-6 flex-1 overflow-y-auto">
-          {/* Cryptographic SHA-256 Audit Trail Signature */}
+          {/* Live WebRTC Feed + Cryptographic SHA-256 Signature */}
+          <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center space-x-3">
+              <Video className="w-5 h-5 text-cyan-400" />
+              <div>
+                <span className="text-[10px] font-mono text-slate-400 uppercase block">LiveKit WebRTC Candidate Feed</span>
+                <span className={`text-xs font-mono ${liveFeedConnected ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {liveFeedConnected ? 'LIVE VIDEO STREAM CONNECTED' : 'SFU STREAM OFFLINE (TELEMETRY MODE)'}
+                </span>
+              </div>
+            </div>
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`h-24 w-40 rounded-lg border border-slate-700 object-cover ${liveFeedConnected ? 'block' : 'hidden'}`}
+            />
+          </div>
+
           <div className="bg-slate-950 p-4 rounded-xl border border-cyan-500/30 flex items-center justify-between">
             <div className="flex items-center space-x-3">
               <Hash className="w-5 h-5 text-cyan-400" />
@@ -87,11 +198,25 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
                 <div className="w-24 h-16 border border-cyan-500/40 rounded flex items-center justify-center text-[10px] font-mono text-cyan-400">
                   SCREEN BOUNDS
                 </div>
-                {/* Simulated Gaze Hotspot */}
-                <div className="absolute top-4 right-6 w-10 h-10 rounded-full bg-rose-500/40 blur-md animate-pulse" />
-                <div className="absolute bottom-2 left-1/2 -translate-x-1/2 w-12 h-8 rounded-full bg-amber-500/40 blur-md" />
+                {bundle.gazeHeatmapData.map((pt, idx) => {
+                  const isOffscreen = pt.x < 35 || pt.x > 65 || pt.y < 30 || pt.y > 70;
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        left: `${Math.min(88, Math.max(8, pt.x))}%`,
+                        top: `${Math.min(82, Math.max(8, pt.y))}%`,
+                      }}
+                      className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full blur-md ${
+                        isOffscreen ? 'w-10 h-10 bg-rose-500/45 animate-pulse' : 'w-10 h-10 bg-cyan-500/30'
+                      }`}
+                    />
+                  );
+                })}
               </div>
-              <p className="text-[10px] text-slate-400 font-mono">Off-screen dwell concentration: 24.8% right, 15.2% desk.</p>
+              <p className="text-[10px] text-slate-400 font-mono">
+                Off-screen dwell ratio: {offscreenGazePct}% ({bundle.gazeHeatmapData.length} tracked zone(s)).
+              </p>
             </div>
 
             {/* Audio Spectrum & Pitch Analyzer */}
@@ -114,7 +239,11 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
                   </div>
                 ))}
               </div>
-              <p className="text-[10px] text-slate-400 font-mono">Secondary voice pitch detected at 500Hz (+94Hz delta).</p>
+              <p className="text-[10px] text-slate-400 font-mono">
+                {hasAudioFlag
+                  ? `Peak vocal energy at ${audioPeak.freqHz}Hz (${audioPeak.dB} dB) with speaker/whisper anomaly.`
+                  : `Peak ambient band ${audioPeak.freqHz}Hz (${audioPeak.dB} dB); voiceprint clear.`}
+              </p>
             </div>
 
             {/* Keystroke Flight Time Graph */}
@@ -124,7 +253,9 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
                   <Keyboard className="w-4 h-4 text-cyan-400" />
                   <span>Keystroke Flight Graph</span>
                 </span>
-                <span className="text-[10px] font-mono text-rose-400 font-bold">ANOMALY DETECTED</span>
+                <span className={`text-[10px] font-mono font-bold ${hasKeystrokeAnomaly ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  {hasKeystrokeAnomaly ? 'ANOMALY DETECTED' : 'NORMAL DYNAMICS'}
+                </span>
               </div>
               <div className="h-32 bg-slate-900 rounded-lg p-3 flex items-center justify-between border border-slate-800 relative">
                 <svg className="w-full h-full text-cyan-400" viewBox="0 0 100 50">
@@ -132,13 +263,19 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="2"
-                    points="0,40 25,38 50,10 75,8 100,38"
+                    points={polylinePoints}
                   />
-                  <circle cx="50" cy="10" r="4" className="fill-rose-500 animate-ping" />
-                  <circle cx="75" cy="8" r="4" className="fill-rose-500 animate-ping" />
+                  {keystrokePts.map((pt, idx) => {
+                    if (!pt.isAnomaly) return null;
+                    const x = keystrokePts.length === 1 ? 50 : Math.round((idx / (keystrokePts.length - 1)) * 100);
+                    const y = Math.max(6, Math.min(44, Math.round(44 - (pt.flightMs / maxFlight) * 36)));
+                    return <circle key={idx} cx={x} cy={y} r="4" className="fill-rose-500 animate-ping" />;
+                  })}
                 </svg>
               </div>
-              <p className="text-[10px] text-slate-400 font-mono">Spike at t=30s indicates paste/macro bot event (20ms flight).</p>
+              <p className="text-[10px] text-slate-400 font-mono">
+                {keystrokePts.filter((p) => p.isAnomaly).length} anomalous keystroke window(s) across {keystrokePts.length} samples.
+              </p>
             </div>
           </div>
 
@@ -148,7 +285,9 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
               <div className="flex items-center justify-between">
                 <span className="text-xs font-mono font-bold text-rose-400 flex items-center gap-1.5">
                   <FileText className="w-4 h-4" />
-                  <span>DeBERTa-v3 NLP Similarity Match (94.2% Cosine Score)</span>
+                  <span>
+                    DeBERTa-v3 NLP Similarity Match ({(bundle.debertaMatches[0].similarityScore * 100).toFixed(1)}% Cosine Score)
+                  </span>
                 </span>
                 <span className="px-2 py-0.5 bg-rose-500/20 text-rose-300 rounded text-[10px] font-mono font-bold">
                   COLLUSION FLAGGED
@@ -224,18 +363,24 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({ bundle
               Invalidate Session
             </button>
             {interventionStatus && (
-              <span className="text-[11px] font-mono text-cyan-400 bg-cyan-950/60 px-2.5 py-1 rounded border border-cyan-800">
+              <span
+                className={`text-[11px] font-mono px-2.5 py-1 rounded border ${
+                  interventionError
+                    ? 'text-amber-300 bg-amber-950/60 border-amber-800'
+                    : 'text-cyan-400 bg-cyan-950/60 border-cyan-800'
+                }`}
+              >
                 {interventionStatus}
               </span>
             )}
           </div>
 
           <button
-            onClick={() => alert(`Downloading Certified SHA-256 Bundle PDF for ${bundle.examineeName}...`)}
+            onClick={handleExportBundle}
             className="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 font-bold text-xs text-white shadow-lg shadow-cyan-500/20 flex items-center space-x-2"
           >
             <Download className="w-4 h-4" />
-            <span>Export Evidence Bundle (PDF / JSON)</span>
+            <span>Export Evidence Bundle (JSON)</span>
           </button>
         </div>
       </div>

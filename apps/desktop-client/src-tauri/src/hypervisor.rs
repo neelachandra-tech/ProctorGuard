@@ -26,29 +26,25 @@ pub fn audit_hypervisor() -> HypervisorStatus {
             hypervisor_present_bit = true;
             is_vm = true;
             vm_features_detected.push("CPUID ECX Bit 31 (Hypervisor Present)".to_string());
-        }
 
-        let cpuid_hv = __cpuid(0x40000000);
-        let mut vendor_bytes = Vec::new();
-        vendor_bytes.extend_from_slice(&cpuid_hv.ebx.to_le_bytes());
-        vendor_bytes.extend_from_slice(&cpuid_hv.ecx.to_le_bytes());
-        vendor_bytes.extend_from_slice(&cpuid_hv.edx.to_le_bytes());
+            let cpuid_hv = __cpuid(0x40000000);
+            let mut vendor_bytes = Vec::new();
+            vendor_bytes.extend_from_slice(&cpuid_hv.ebx.to_le_bytes());
+            vendor_bytes.extend_from_slice(&cpuid_hv.ecx.to_le_bytes());
+            vendor_bytes.extend_from_slice(&cpuid_hv.edx.to_le_bytes());
 
-        if let Ok(vendor_str) = String::from_utf8(vendor_bytes) {
-            let trimmed = vendor_str.trim_matches('\0').trim();
-            if !trimmed.is_empty() {
-                vendor_id = trimmed.to_string();
-                match trimmed {
-                    "KVMKVMKVM" => vm_features_detected.push("QEMU/KVM Hypervisor Detected".into()),
-                    "VMwareVMware" => vm_features_detected.push("VMware Workstation/ESXi Detected".into()),
-                    "Microsoft Hv" => vm_features_detected.push("Microsoft Hyper-V / WSL2 Detected".into()),
-                    "VBoxVBoxVBox" => vm_features_detected.push("Oracle VirtualBox Detected".into()),
-                    "XenVMMXenVMM" => vm_features_detected.push("Xen Hypervisor Detected".into()),
-                    "prl hyperv" => vm_features_detected.push("Parallels Desktop Detected".into()),
-                    _ => {
-                        if hypervisor_present_bit {
-                            vm_features_detected.push(format!("Generic Hypervisor Vendor: {}", trimmed));
-                        }
+            if let Ok(vendor_str) = String::from_utf8(vendor_bytes) {
+                let trimmed = vendor_str.trim_matches('\0').trim();
+                if !trimmed.is_empty() {
+                    vendor_id = trimmed.to_string();
+                    match trimmed {
+                        "KVMKVMKVM" => vm_features_detected.push("QEMU/KVM Hypervisor Detected".into()),
+                        "VMwareVMware" => vm_features_detected.push("VMware Workstation/ESXi Detected".into()),
+                        "Microsoft Hv" => vm_features_detected.push("Microsoft Hyper-V / WSL2 Detected".into()),
+                        "VBoxVBoxVBox" => vm_features_detected.push("Oracle VirtualBox Detected".into()),
+                        "XenVMMXenVMM" => vm_features_detected.push("Xen Hypervisor Detected".into()),
+                        "prl hyperv" => vm_features_detected.push("Parallels Desktop Detected".into()),
+                        _ => vm_features_detected.push(format!("Generic Hypervisor Vendor: {}", trimmed)),
                     }
                 }
             }

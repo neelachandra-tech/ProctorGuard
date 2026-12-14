@@ -67,6 +67,7 @@ services:
       - POSTGRES_PASSWORD=proctor_secure_pass
     volumes:
       - timescale_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
 
   # 4. MinIO S3-Compatible Object Storage for Evidence Clip Bundles
   minio:

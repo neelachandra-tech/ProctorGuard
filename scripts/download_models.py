@@ -26,6 +26,12 @@ MODELS = {
         "file": "deberta_collusion.onnx",
         "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx",
         "description": "Transformer NLP Cosine Similarity & Text Collusion Model"
+    },
+    "deberta_tokenizer": {
+        "dir": "models/deberta",
+        "file": "tokenizer.json",
+        "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/tokenizer.json",
+        "description": "WordPiece Tokenizer Vocabulary for Transformer NLP Model"
     }
 }
 

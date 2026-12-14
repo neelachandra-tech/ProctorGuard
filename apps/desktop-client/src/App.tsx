@@ -1,113 +1,182 @@
-import React, { useState, useEffect } from 'react';
-import { Navbar } from './components/Navbar';
-import { SecurityOverview } from './components/SecurityOverview';
-import { BiometricEnrollment } from './components/BiometricEnrollment';
-import { ExamineeConsole } from './components/ExamineeConsole';
-import { ExaminerPortal } from './components/ExaminerPortal';
-import { K8sTopology } from './components/K8sTopology';
-import { PostExamReport } from './components/PostExamReport';
-import { ExamineeProfile, ViolationEvent } from './types/proctor';
-import { verifySessionWithGateway, postTelemetryEvent } from './utils/api';
+import React, { Suspense, useState, useEffect } from 'react';
+import { CandidateStage, Navbar } from './components/Navbar';
+import { CandidateLogin } from './components/CandidateLogin';
+import { AuthenticatedUser, ExamDefinition, ExamineeProfile, ViolationEvent } from './types/proctor';
+
+const BiometricEnrollment = React.lazy(() =>
+  import('./components/BiometricEnrollment').then((m) => ({ default: m.BiometricEnrollment }))
+);
+const ExamineeConsole = React.lazy(() =>
+  import('./components/ExamineeConsole').then((m) => ({ default: m.ExamineeConsole }))
+);
+const PostExamReport = React.lazy(() =>
+  import('./components/PostExamReport').then((m) => ({ default: m.PostExamReport }))
+);
+import { verifySessionWithGateway, postTelemetryEvent, setAuthToken } from './utils/api';
 import {
   fetchNativeSecurityState,
+  NativeSystemSecurityState,
   startNativeKeyboardLockdown,
   stopNativeKeyboardLockdown,
   isTauri,
 } from './utils/tauriBridge';
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'ENROLLMENT' | 'EXAMINEE' | 'EXAMINER' | 'REPORT' | 'K8S'>('OVERVIEW');
+  const [stage, setStage] = useState<CandidateStage>('LOGIN');
   const [isNativeKiosk, setIsNativeKiosk] = useState<boolean>(false);
+  const [nativeSecurity, setNativeSecurity] = useState<NativeSystemSecurityState | null>(null);
 
-  // Examinee Profile
-  const [profile, setProfile] = useState<ExamineeProfile>({
-    id: 'EX-9042',
-    name: 'Alex Rivera',
-    email: 'alex.rivera@university.edu',
-    course: 'CS-401 Distributed Systems',
-    examId: 'EXAM-2026-FINAL',
-    face: {
-      enrolledAt: Date.now() - 3600000,
-      embeddingVector512: Array.from({ length: 512 }, () => 0.05),
-      faceMeshLandmarksCount: 468,
-      yawPitchBaseline: { yaw: 0.1, pitch: -0.5 },
-      status: 'VERIFIED',
-    },
-    voice: {
-      enrolledAt: Date.now() - 3600000,
-      pitchBaselineHz: 142.5,
-      spectralFingerprint: [0.1, 0.4, 0.8, 0.6, 0.3],
-      audioSampleDurationSec: 5.0,
-      status: 'VERIFIED',
-    },
-    keystroke: {
-      enrolledAt: Date.now() - 3600000,
-      averageDwellMs: 108.4,
-      averageFlightMs: 135.2,
-      sampleCount: 45,
-      status: 'VERIFIED',
-    },
-    isVmDetected: false,
-    pnpAudited: true,
-  });
+  const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
+  const [selectedExam, setSelectedExam] = useState<ExamDefinition | null>(null);
+  const [profile, setProfile] = useState<ExamineeProfile | null>(null);
 
   const [violations, setViolations] = useState<ViolationEvent[]>([]);
-  const [securityScore, setSecurityScore] = useState<number>(98);
-  const [sessionToken, setSessionToken] = useState<string>('');
+  const [securityScore, setSecurityScore] = useState<number>(100);
+  const [livekitToken, setLivekitToken] = useState<string | undefined>(undefined);
+  const [submissionId, setSubmissionId] = useState<string | undefined>(undefined);
+  const [gatewayVerified, setGatewayVerified] = useState<boolean>(false);
 
-  // Native Tauri v2 Kiosk Integration
+  // Native Tauri v2 Kiosk Audit on startup
   useEffect(() => {
     if (isTauri()) {
       setIsNativeKiosk(true);
       fetchNativeSecurityState().then((state) => {
-        if (state) {
-          setProfile((prev) => ({
-            ...prev,
-            isVmDetected: state.hypervisor.is_vm,
-            pnpAudited: !state.driver_audit.has_blacklisted_drivers,
-          }));
-        }
+        if (state) setNativeSecurity(state);
       });
-
-      startNativeKeyboardLockdown();
-
-      return () => {
-        stopNativeKeyboardLockdown();
-      };
     }
   }, []);
 
-  // Initial Session Verification with Backend Gateway
+  // Activate native Win32 keyboard lockdown and periodic process/driver watchdog during active exam
   useEffect(() => {
-    verifySessionWithGateway({
-      sessionId: `SESS-${profile.id.replace('EX-', '')}`,
-      examineeId: profile.id,
-      examineeName: profile.name,
-      course: profile.course,
-      examId: profile.examId,
-      deviceToken: isNativeKiosk ? 'DEV-TOK-TAURI-NATIVE-9042' : 'DEV-TOK-BROWSER-9042',
-      isVm: profile.isVmDetected,
-    }).then((res) => {
-      if (res.sessionJwt) {
-        setSessionToken(res.sessionJwt);
-      }
+    if (!isTauri()) return;
+    if (stage === 'EXAMINEE') {
+      startNativeKeyboardLockdown();
+      let flaggedProcesses = false;
+      const watchdogInterval = setInterval(() => {
+        fetchNativeSecurityState().then((state) => {
+          if (!state) return;
+          setNativeSecurity(state);
+          if (state.hypervisor.is_vm) {
+            handleViolationTriggered({
+              id: `EVT-${Date.now()}`,
+              examineeId: profile?.id || 'EX-UNKNOWN',
+              examineeName: profile?.name || 'Candidate',
+              timestampMs: Date.now(),
+              formattedTime: new Date().toLocaleTimeString(),
+              type: 'KEYBOARD_ANOMALY',
+              severity: 'CRITICAL',
+              description: `Hypervisor detected mid-session (${state.hypervisor.vendor_id}).`,
+              metrics: {},
+            });
+          }
+          const blacklisted = state.process_audit?.blacklisted_found || [];
+          if (blacklisted.length > 0 && !flaggedProcesses) {
+            flaggedProcesses = true;
+            handleViolationTriggered({
+              id: `EVT-${Date.now()}`,
+              examineeId: profile?.id || 'EX-UNKNOWN',
+              examineeName: profile?.name || 'Candidate',
+              timestampMs: Date.now(),
+              formattedTime: new Date().toLocaleTimeString(),
+              type: 'KEYBOARD_ANOMALY',
+              severity: 'CRITICAL',
+              description: `Prohibited background process detected: ${blacklisted.map((p) => p.name).join(', ')}.`,
+              metrics: {},
+            });
+          }
+        });
+      }, 10000);
+      return () => {
+        clearInterval(watchdogInterval);
+        stopNativeKeyboardLockdown();
+      };
+    }
+    stopNativeKeyboardLockdown();
+  }, [stage, profile?.id, profile?.name]);
+
+  const handleAuthenticated = async (user: AuthenticatedUser, exam: ExamDefinition, lkToken?: string) => {
+    const isVm = nativeSecurity?.hypervisor.is_vm ?? false;
+    const pnpAudited = nativeSecurity ? !nativeSecurity.driver_audit.has_blacklisted_drivers : true;
+
+    const initialProfile: ExamineeProfile = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      course: exam.course,
+      examId: exam.id,
+      face: {
+        enrolledAt: Date.now(),
+        embeddingVector512: [],
+        faceMeshLandmarksCount: 468,
+        yawPitchBaseline: { yaw: 0, pitch: 0 },
+        status: 'PENDING',
+      },
+      voice: {
+        enrolledAt: Date.now(),
+        pitchBaselineHz: user.enrolled_pitch_hz || 140.0,
+        spectralFingerprint: [],
+        audioSampleDurationSec: 0,
+        status: 'PENDING',
+      },
+      keystroke: {
+        enrolledAt: Date.now(),
+        averageDwellMs: user.enrolled_dwell_ms || 110.0,
+        averageFlightMs: user.enrolled_flight_ms || 135.0,
+        sampleCount: 0,
+        status: 'PENDING',
+      },
+      isVmDetected: isVm,
+      pnpAudited,
+    };
+
+    setAuthUser(user);
+    setSelectedExam(exam);
+    setProfile(initialProfile);
+    setViolations([]);
+    setSecurityScore(100);
+    setSubmissionId(undefined);
+
+    const verifyRes = await verifySessionWithGateway({
+      sessionId: `SESS-${user.id.replace('EX-', '')}`,
+      examineeId: user.id,
+      examineeName: user.name,
+      course: exam.course,
+      examId: exam.id,
+      deviceToken: isNativeKiosk ? `DEV-TAURI-${user.id}` : `DEV-WEB-${user.id}`,
+      isVm,
     });
-  }, [profile.id, profile.name, profile.course, profile.examId, profile.isVmDetected, isNativeKiosk]);
+    setGatewayVerified(Boolean(verifyRes.sessionJwt));
+    setLivekitToken(verifyRes.livekitToken || lkToken);
+    setStage('ENROLLMENT');
+  };
 
   const handleEnrollmentComplete = (updated: ExamineeProfile) => {
     setProfile(updated);
-    setActiveTab('EXAMINEE');
+    setStage('EXAMINEE');
+  };
+
+  const handleSignOut = () => {
+    setAuthToken(null);
+    setAuthUser(null);
+    setSelectedExam(null);
+    setProfile(null);
+    setLivekitToken(undefined);
+    setGatewayVerified(false);
+    setViolations([]);
+    setSecurityScore(100);
+    setStage('LOGIN');
   };
 
   const handleViolationTriggered = (evt: ViolationEvent) => {
+    if (!profile) return;
     setViolations((prev) => [evt, ...prev]);
     setSecurityScore((prev) => Math.max(25, prev - 15));
 
-    // Post to API Gateway & Fusion Engine
     postTelemetryEvent({
       sessionId: `SESS-${profile.id.replace('EX-', '')}`,
       examineeId: profile.id,
       examineeName: profile.name,
+      course: profile.course,
       eventType: evt.type,
       severity: evt.severity,
       description: evt.description,
@@ -116,25 +185,24 @@ export const App: React.FC = () => {
     });
   };
 
-  // Global Browser Lockdown Interceptors & Tab Switch Watchdog
+  // Global Browser Lockdown Interceptors during Exam Stage
   useEffect(() => {
-    const handleContextMenu = (e: MouseEvent) => {
-      e.preventDefault();
-    };
+    if (stage !== 'EXAMINEE' || !profile) return;
+
+    const handleContextMenu = (e: MouseEvent) => e.preventDefault();
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Intercept Alt+Tab, Win Key, PrintScreen, F12, Ctrl+C, Ctrl+V, Ctrl+U
       if (
         e.key === 'PrintScreen' ||
         (e.altKey && e.key === 'Tab') ||
         e.key === 'Meta' ||
         e.key === 'F12' ||
-        (e.ctrlKey && (e.key === 'c' || e.key === 'v' || e.key === 'u' || e.key === 'i'))
+        (e.ctrlKey && ['c', 'v', 'u', 'i'].includes(e.key.toLowerCase()))
       ) {
         e.preventDefault();
         e.stopPropagation();
 
-        const evt: ViolationEvent = {
+        handleViolationTriggered({
           id: `EVT-${Date.now()}`,
           examineeId: profile.id,
           examineeName: profile.name,
@@ -144,14 +212,13 @@ export const App: React.FC = () => {
           severity: 'HIGH',
           description: `Blocked forbidden shortcut attempt (${e.key}).`,
           metrics: { keystrokeAnomalyScore: 0.95 },
-        };
-        handleViolationTriggered(evt);
+        });
       }
     };
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        const evt: ViolationEvent = {
+        handleViolationTriggered({
           id: `EVT-${Date.now()}`,
           examineeId: profile.id,
           examineeName: profile.name,
@@ -159,10 +226,9 @@ export const App: React.FC = () => {
           formattedTime: new Date().toLocaleTimeString(),
           type: 'GAZE_STRAY',
           severity: 'CRITICAL',
-          description: 'Candidate switched window/tab focus away from exam container.',
+          description: 'Candidate switched window/tab focus away from examination window.',
           metrics: { gazeYaw: 45.0, gazePitch: -30.0 },
-        };
-        handleViolationTriggered(evt);
+        });
       }
     };
 
@@ -175,55 +241,61 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [profile]);
+  }, [stage, profile]);
 
   return (
     <div className="min-h-screen bg-[#0a0d14] text-slate-100 flex flex-col font-sans select-none">
       <Navbar
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        stage={stage}
+        user={authUser}
         systemSecurityScore={securityScore}
         isNativeKiosk={isNativeKiosk}
+        onSignOut={handleSignOut}
       />
 
       <main className="flex-1 pb-12">
-        {activeTab === 'OVERVIEW' && (
-          <SecurityOverview
-            onNavigate={setActiveTab}
-            isNativeKiosk={isNativeKiosk}
-            systemSecurityScore={securityScore}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="max-w-md mx-auto py-16 text-center text-xs font-mono text-slate-400">
+              Loading examination module...
+            </div>
+          }
+        >
+          {stage === 'LOGIN' && (
+            <CandidateLogin nativeSecurity={nativeSecurity} onAuthenticated={handleAuthenticated} />
+          )}
 
-        {activeTab === 'ENROLLMENT' && (
-          <BiometricEnrollment profile={profile} onEnrollmentComplete={handleEnrollmentComplete} />
-        )}
+          {stage === 'ENROLLMENT' && profile && (
+            <BiometricEnrollment profile={profile} onEnrollmentComplete={handleEnrollmentComplete} />
+          )}
 
-        {activeTab === 'EXAMINEE' && (
-          <ExamineeConsole
-            profile={profile}
-            onViolationTriggered={handleViolationTriggered}
-            onViewReport={() => setActiveTab('REPORT')}
-            onNavigate={setActiveTab}
-          />
-        )}
+          {stage === 'EXAMINEE' && profile && selectedExam && (
+            <ExamineeConsole
+              profile={profile}
+              exam={selectedExam}
+              livekitToken={livekitToken}
+              onViolationTriggered={handleViolationTriggered}
+              onExamSubmitted={(subId) => {
+                setSubmissionId(subId);
+                setStage('REPORT');
+              }}
+            />
+          )}
 
-        {activeTab === 'EXAMINER' && <ExaminerPortal />}
-
-        {activeTab === 'REPORT' && (
-          <PostExamReport
-            profile={profile}
-            violations={violations}
-            integrityScore={securityScore}
-            onReturnToExam={() => setActiveTab('EXAMINEE')}
-          />
-        )}
-
-        {activeTab === 'K8S' && <K8sTopology />}
+          {stage === 'REPORT' && profile && (
+            <PostExamReport
+              profile={profile}
+              violations={violations}
+              integrityScore={securityScore}
+              submissionId={submissionId}
+              onSignOut={handleSignOut}
+            />
+          )}
+        </Suspense>
       </main>
 
       <footer className="border-t border-slate-900 bg-[#07090f] py-4 text-center text-xs font-mono text-slate-500">
-        ProctorGuard v2.4 • Tauri v2 OS Lockdown • DeBERTa Collusion Engine • K8s Scaling (1,000+ Sessions)
+        ProctorGuard Secure Examination Client • {gatewayVerified ? 'Gateway Authenticated' : 'Pre-Session Gate'}
       </footer>
     </div>
   );

@@ -43,7 +43,7 @@ export interface ViolationEvent {
   examineeName: string;
   timestampMs: number;
   formattedTime: string;
-  type: 'GAZE_STRAY' | 'AUDIO_WHISPER' | 'SECOND_SPEAKER' | 'FACE_MISMATCH' | 'KEYBOARD_ANOMALY' | 'COLLUSION_MATCH';
+  type: 'GAZE_STRAY' | 'AUDIO_WHISPER' | 'SECOND_SPEAKER' | 'FACE_MISSING' | 'FACE_MISMATCH' | 'MULTIPLE_FACES' | 'KEY_ANOMALY' | 'KEYBOARD_ANOMALY' | 'COLLUSION_PAIR' | 'COLLUSION_MATCH';
   severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   description: string;
   metrics: {
@@ -108,4 +108,22 @@ export interface ExamQuestion {
   options?: string[];
   userAnswer?: string;
   wordCount?: number;
+}
+
+export interface ExamDefinition {
+  id: string;
+  course: string;
+  title: string;
+  duration_sec: number;
+  questions: ExamQuestion[];
+}
+
+export interface AuthenticatedUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'EXAMINEE' | 'PROCTOR';
+  enrolled_pitch_hz?: number;
+  enrolled_dwell_ms?: number;
+  enrolled_flight_ms?: number;
 }

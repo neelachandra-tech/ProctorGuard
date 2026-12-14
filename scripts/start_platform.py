@@ -11,29 +11,76 @@ Launches and monitors all 7 architectural tiers:
 - Tier 7: Standalone Examiner Portal (:5174)
 """
 
+from collections import deque
 import subprocess
 import time
 import sys
 import os
+import shutil
+import threading
 import urllib.request
 import signal
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def _docker_image_exists(image_tag):
+    if not shutil.which("docker"):
+        return False
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", image_tag],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def resolve_go_cmd(service_dir, binary_name, port):
+    image_tag = f"proctorguard/{binary_name}:2.4.0"
+    if sys.platform == "win32" and _docker_image_exists(image_tag):
+        container_name = f"pg-{binary_name}"
+        return [
+            "docker", "run", "--rm", "--name", container_name,
+            "-e", "REDIS_ADDR=host.docker.internal:6379",
+            "-e", "FUSION_URL=http://host.docker.internal:8081",
+            "-e", "VISION_URL=http://host.docker.internal:8082",
+            "-e", "AUDIO_URL=http://host.docker.internal:8083",
+            "-e", "NLP_URL=http://host.docker.internal:8084",
+            "-e", "MINIO_ENDPOINT=http://host.docker.internal:9000",
+            "-e", "TIMESCALE_ADDR=host.docker.internal:5432",
+            "-e", "LIVEKIT_URL=http://host.docker.internal:7880",
+            "-p", f"{port}:{port}",
+            image_tag,
+        ]
+    exe_name = f"{binary_name}.exe" if sys.platform == "win32" else binary_name
+    exe_path = os.path.join(service_dir, exe_name)
+    if shutil.which("go"):
+        return ["go", "run", "."]
+    if os.path.isfile(exe_path):
+        return [exe_path]
+    return ["go", "run", "main.go"]
+
+
 SERVICES = [
     {
         "name": "API Gateway (Go)",
-        "cmd": ["go", "run", "main.go"],
+        "cmd": resolve_go_cmd(os.path.join(BASE_DIR, "services", "api-gateway"), "api-gateway", 8080),
         "cwd": os.path.join(BASE_DIR, "services", "api-gateway"),
         "url": "http://localhost:8080/healthz",
-        "port": 8080
+        "port": 8080,
+        "container": "pg-api-gateway"
     },
     {
         "name": "Fusion Engine (Go)",
-        "cmd": ["go", "run", "main.go"],
+        "cmd": resolve_go_cmd(os.path.join(BASE_DIR, "services", "fusion-engine"), "fusion-engine", 8081),
         "cwd": os.path.join(BASE_DIR, "services", "fusion-engine"),
         "url": "http://localhost:8081/healthz",
-        "port": 8081
+        "port": 8081,
+        "container": "pg-fusion-engine"
     },
     {
         "name": "AI Vision Worker",
@@ -74,6 +121,19 @@ SERVICES = [
 
 processes = []
 
+
+def _drain_stderr(pipe, buffer):
+    try:
+        for line in pipe:
+            buffer.append(line.rstrip())
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
 def check_service(url):
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'ProctorGuard-HealthCheck'})
@@ -86,14 +146,30 @@ def shutdown_all(signum=None, frame=None):
     print("\n[!] Shutting down all ProctorGuard microservices...")
     for p, svc in processes:
         try:
-            p.terminate()
+            if svc.get("container") and svc["cmd"][0] == "docker":
+                subprocess.run(
+                    ["docker", "rm", "-f", svc["container"]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            if p.poll() is not None:
+                continue
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                p.terminate()
         except Exception:
             pass
     sys.exit(0)
 
 def main():
     signal.signal(signal.SIGINT, shutdown_all)
-    signal.signal(signal.SIGTERM, shutdown_all)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, shutdown_all)
 
     print("==================================================================")
     print("   ProctorGuard: Unified Multi-Agent Proctoring Orchestrator      ")
@@ -101,15 +177,25 @@ def main():
 
     for svc in SERVICES:
         print(f"[*] Starting {svc['name']} (Port {svc['port']})...")
+        if svc.get("container") and svc["cmd"][0] == "docker":
+            subprocess.run(["docker", "rm", "-f", svc["container"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         shell_needed = sys.platform == "win32" and svc["cmd"][0] in ("npm", "go")
-        p = subprocess.Popen(
-            svc["cmd"],
-            cwd=svc["cwd"],
-            shell=shell_needed,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-        processes.append((p, svc))
+        try:
+            p = subprocess.Popen(
+                svc["cmd"],
+                cwd=svc["cwd"],
+                shell=shell_needed,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+            err_buf = deque(maxlen=15)
+            if p.stderr:
+                threading.Thread(target=_drain_stderr, args=(p.stderr, err_buf), daemon=True).start()
+            svc["_err_buf"] = err_buf
+            processes.append((p, svc))
+        except FileNotFoundError as exc:
+            print(f"  [!] Failed to launch {svc['name']}: {exc}")
 
     print("\n[*] Waiting for microservice warmup and health checks...\n")
     time.sleep(3)
@@ -118,10 +204,17 @@ def main():
         all_ready = True
         print(f"--- Health Check Round {attempt}/5 ---")
         for p, svc in processes:
-            status = check_service(svc["url"])
-            mark = "READY [200 OK]" if status else "WAITING..."
-            if not status:
+            exit_code = p.poll()
+            if exit_code is not None:
+                err_buf = svc.get("_err_buf")
+                err_msg = err_buf[-1] if err_buf else ""
+                mark = f"EXITED (code {exit_code})" + (f" [{err_msg}]" if err_msg else "")
                 all_ready = False
+            else:
+                status = check_service(svc["url"])
+                mark = "READY [200 OK]" if status else "WAITING..."
+                if not status:
+                    all_ready = False
             print(f"  • {svc['name']:<28} -> {mark} ({svc['url']})")
         if all_ready:
             print("\n[+] All ProctorGuard microservices are healthy and actively streaming!")

@@ -24,7 +24,63 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: auth-biometrics-service
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/exams
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/exam
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/biometrics
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/ai
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/livekit
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/session
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/telemetry
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 8080
+          - path: /api/v1/appeals
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
                 port:
                   number: 8080
           - path: /api/v1/fusion
@@ -40,11 +96,4 @@ spec:
               service:
                 name: nlp-similarity-service
                 port:
-                  number: 8082
-          - path: /api/v1/evidence
-            pathType: Prefix
-            backend:
-              service:
-                name: audit-evidence-service
-                port:
-                  number: 8083
+                  number: 8084

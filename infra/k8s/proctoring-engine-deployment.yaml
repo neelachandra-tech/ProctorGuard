@@ -23,16 +23,32 @@ spec:
     spec:
       containers:
         - name: proctoring-engine
-          image: nginx:alpine
+          image: proctorguard/fusion-engine:2.4.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8081
               name: websocket-http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 10
           env:
             - name: REDIS_HOST
               value: "redis-cluster-service"
             - name: REDIS_PORT
               value: "6379"
+            - name: MINIO_ENDPOINT
+              value: "http://minio-service:9000"
+            - name: MINIO_BUCKET
+              value: "proctorguard-evidence"
             - name: KAFKA_BROKERS
               value: "kafka-service:9092"
             - name: MAX_CONCURRENT_SESSIONS

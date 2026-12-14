@@ -2,9 +2,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-v2.0-blueviolet.svg)](https://tauri.app/)
-[![React](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev/)
+[![React](https://img.shields.io/badge/React-18-61dafb.svg)](https://react.dev/)
 [![Go](https://img.shields.io/badge/Go-1.22-00ADD8.svg)](https://go.dev/)
-[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-1.19-yellow.svg)](https://onnxruntime.ai/)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-1.30-yellow.svg)](https://onnxruntime.ai/)
 
 **ProctorGuard** is an enterprise-grade, multi-agent remote proctoring architecture designed to detect cheating across visual, audio, keystroke biometric, and NLP text channels in real time.
 
@@ -15,13 +15,13 @@
 ```mermaid
 graph TD
     subgraph Client Tier
-        DC["Desktop Kiosk App (React 19 + Tauri v2 Rust Hooks)"]
-        EP["Examiner Web Portal (Standalone React 19 + Tailwind)"]
+        DC["Desktop Kiosk App (React 18 + Tauri v2 Rust Hooks)"]
+        EP["Examiner Web Portal (Standalone React 18 + Tailwind)"]
     end
 
     subgraph Core Services Tier (Go)
-        GW["API Gateway (Port 8080)"]
-        FE["Anomaly Fusion Engine (Port 8081)"]
+        GW["API Gateway (Port 8080 • LiveKit JWT)"]
+        FE["Anomaly Fusion Engine (Port 8081 • SSE + MinIO + TimescaleDB)"]
     end
 
     subgraph AI Microservice Workers (Python + ONNX)
@@ -90,11 +90,21 @@ npm run dev:examiner  # Standalone Examiner Portal (http://localhost:5174)
 
 ### 🔌 Microservice Ports & REST API Endpoints
 - **API Gateway (`:8080`)**:
-  - `POST /api/v1/session/verify` (Candidate session auth & hypervisor barrier)
-  - `GET  /api/v1/sessions` (Active candidate sessions list)
-  - `POST /api/v1/telemetry/event` (Kiosk lockdown event ingestion & relay)
-  - `POST /api/v1/telemetry/keystroke` (Flight/dwell keystroke dynamics check)
+  - `POST /api/v1/auth/login` & `POST /api/v1/auth/register` (PBKDF2 + HS256 JWT issuance; `EXAMINEE` / `PROCTOR` RBAC)
+  - `GET  /api/v1/auth/me` (Authenticated profile metadata)
+  - `POST /api/v1/biometrics/enroll` (Persist real captured 512-d face descriptor, voice pitch $F_0$, and keystroke baselines)
+  - `GET/POST /api/v1/exams` (Fetch scheduled exams / publish new exam questions as `PROCTOR`)
+  - `POST /api/v1/exam/submit` & `GET /api/v1/exam/submissions` (Submit answers & trigger cross-examinee NLP collusion check)
+  - `POST /api/v1/session/verify` (Candidate session auth, LiveKit JWT issuance & hypervisor barrier)
+  - `GET  /api/v1/sessions` (`PROCTOR`: Active candidate sessions list)
+  - `POST /api/v1/telemetry/event` & `POST /api/v1/telemetry/keystroke` (Lockdown & typing telemetry)
+  - `POST/GET /api/v1/appeals` (Post-exam candidate grievance appeal submission & retrieval)
+  - `POST /api/v1/ai/vision/process`, `/api/v1/ai/audio/process`, `/api/v1/ai/nlp/analyze` & `/api/v1/fusion/*` (Authenticated gateway reverse-proxy routes)
+- **Seeded Local Accounts (Development)**:
+  - Candidate (`:5173`): `alex.rivera@university.edu` / `exam2026` (or register any new candidate account)
+  - Proctor (`:5174`): `proctor@university.edu` / `proctor2026`
 - **Anomaly Fusion Engine (`:8081`)**:
+  - `POST /api/v1/fusion/session/register` (Register verified session metadata before anomalies)
   - `POST /api/v1/fusion/ingest` (Ingest anomaly event & calculate exponential decay)
   - `GET  /api/v1/fusion/states` (Real-time active candidate threat grid)
   - `GET  /api/v1/fusion/state?session_id=...` (Single session risk status)
@@ -116,19 +126,23 @@ npm run dev:examiner  # Standalone Examiner Portal (http://localhost:5174)
 ```
 ProctorGuard/
 ├── apps/
-│   ├── desktop-client/      # React 19 + Tauri v2 Kiosk Application
-│   └── examiner-portal/     # Standalone React 19 Examiner Web Portal
+│   ├── desktop-client/      # React 18 + Tauri v2 Kiosk Application (Win32 hooks & SetupDi PnP audit)
+│   └── examiner-portal/     # Standalone React 18 Examiner Web Portal
 ├── services/
-│   ├── api-gateway/         # Go HTTP Session Verification Service
-│   ├── fusion-engine/       # Go Real-time Anomaly Aggregation Engine
-│   ├── ai-vision-worker/    # Python FaceNet Gaze & Headcount Worker
-│   ├── ai-audio-worker/     # Python Silero VAD Speech Worker
-│   └── ai-nlp-collusion/    # Python DeBERTa Text Collusion Worker
+│   ├── api-gateway/         # Go HTTP Session Verification, LiveKit JWT & Keystroke Service
+│   ├── fusion-engine/       # Go Temporal Decay Engine, SSE, Redis, MinIO & TimescaleDB Vault
+│   ├── ai-vision-worker/    # Python ONNX FaceNet / UltraFace Gaze & Headcount Worker
+│   ├── ai-audio-worker/     # Python ONNX Silero VAD Speech & Whisper Worker
+│   ├── ai-nlp-collusion/    # Python ONNX DeBERTa/MiniLM Text Collusion Worker
+│   └── test_workers.py      # AI Worker Unit Test Suite
 ├── infra/
+│   ├── db/init.sql          # TimescaleDB Audit & Evidence Schema
 │   ├── docker-compose.dev.yml
 │   └── k8s/                 # Kubernetes Manifests
 ├── scripts/
-│   └── download_models.py   # ONNX Model Weight Manager
+│   ├── download_models.py   # ONNX Model Weight Manager
+│   ├── run_backend_tests.py # Go Backend Vet & Test Runner (with Docker fallback)
+│   └── start_platform.py    # Unified 7-Tier Platform Orchestrator
 ├── package.json
 └── README.md
 ```

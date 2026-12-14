@@ -1,19 +1,22 @@
 pub mod driver_audit;
 pub mod hypervisor;
 pub mod keyboard_hook;
+pub mod process_watchdog;
 
 use driver_audit::{audit_pnp_peripherals, AuditReport};
 use hypervisor::{audit_hypervisor, HypervisorStatus};
 use keyboard_hook::{
-    calculate_dynamics_profile, init_keyboard_hook, record_keystroke_sample, stop_keyboard_hook,
-    KeystrokeDynamicsProfile, KeystrokeEvent,
+    calculate_dynamics_profile, init_keyboard_hook, is_hook_active, record_keystroke_sample,
+    stop_keyboard_hook, KeystrokeDynamicsProfile, KeystrokeEvent,
 };
+use process_watchdog::{audit_running_processes, ProcessAuditReport};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SystemSecurityState {
     pub hypervisor: HypervisorStatus,
     pub driver_audit: AuditReport,
+    pub process_audit: ProcessAuditReport,
     pub hook_active: bool,
     pub timestamp_ms: u64,
 }
@@ -22,11 +25,13 @@ pub struct SystemSecurityState {
 fn get_system_security_state() -> SystemSecurityState {
     let hypervisor = audit_hypervisor();
     let driver_audit = audit_pnp_peripherals();
-    let hook_active = true;
+    let process_audit = audit_running_processes();
+    let hook_active = is_hook_active();
 
     SystemSecurityState {
         hypervisor,
         driver_audit,
+        process_audit,
         hook_active,
         timestamp_ms: chrono::Utc::now().timestamp_millis() as u64,
     }

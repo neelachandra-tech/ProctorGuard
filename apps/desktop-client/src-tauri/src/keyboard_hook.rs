@@ -1,8 +1,20 @@
 // Low-Level Win32 Keyboard Hook & Microsecond Keystroke Dynamics Engine
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, WH_KEYBOARD_LL, WM_QUIT,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeystrokeEvent {
@@ -25,17 +37,74 @@ pub struct KeystrokeDynamicsProfile {
 }
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static EVENT_BUFFER: Mutex<Option<VecDeque<KeystrokeEvent>>> = Mutex::new(None);
 
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 && HOOK_ACTIVE.load(Ordering::SeqCst) {
+        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0;
+        let blocked = matches!(kb.vkCode, 91 | 92 | 44) || (matches!(kb.vkCode, 9 | 27) && alt_down);
+        if blocked {
+            return 1;
+        }
+    }
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+pub fn is_hook_active() -> bool {
+    HOOK_ACTIVE.load(Ordering::SeqCst)
+}
+
 pub fn init_keyboard_hook() -> bool {
-    HOOK_ACTIVE.store(true, Ordering::SeqCst);
-    let mut buffer = EVENT_BUFFER.lock().unwrap();
-    *buffer = Some(VecDeque::with_capacity(1000));
+    if let Ok(mut buffer) = EVENT_BUFFER.lock() {
+        if buffer.is_none() {
+            *buffer = Some(VecDeque::with_capacity(1000));
+        }
+    }
+    if HOOK_ACTIVE.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(|| unsafe {
+            if !HOOK_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
+            if hook != 0 {
+                let mut msg: MSG = std::mem::zeroed();
+                while HOOK_ACTIVE.load(Ordering::SeqCst) && GetMessageW(&mut msg, 0, 0, 0) > 0 {}
+                UnhookWindowsHookEx(hook);
+            }
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+        });
+    }
+
     true
 }
 
 pub fn stop_keyboard_hook() -> bool {
     HOOK_ACTIVE.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    {
+        let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = &HOOK_THREAD_ID;
+    }
     true
 }
 

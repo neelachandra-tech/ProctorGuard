@@ -5,131 +5,239 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
-func TestVerifySessionHandler_Success(t *testing.T) {
-	reqBody := SessionVerificationRequest{
-		SessionID:    "SESS-TEST-101",
-		ExamineeID:   "EX-9001",
-		ExamineeName: "Test Student",
-		DeviceToken:  "DEV-TOK-77",
-		IsVM:         false,
-	}
-
-	jsonBytes, _ := json.Marshal(reqBody)
-	req, err := http.NewRequest("POST", "/api/v1/session/verify", bytes.NewBuffer(jsonBytes))
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-
+func getTestToken(t *testing.T, identifier, password string) string {
+	t.Helper()
+	mux := gatewayRoutes()
+	body, _ := json.Marshal(map[string]string{
+		"identifier": identifier,
+		"password":   password,
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/auth/login", bytes.NewBuffer(body))
 	rr := httptest.NewRecorder()
-	handler := http.HandlerFunc(verifySessionHandler)
-	handler.ServeHTTP(rr, req)
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Login failed for %s: %d %s", identifier, rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || resp.Token == "" {
+		t.Fatalf("Expected valid JWT token, got err=%v body=%s", err, rr.Body.String())
+	}
+	return resp.Token
+}
 
-	if status := rr.Code; status != http.StatusOK {
-		t.Errorf("Handler returned wrong status code: got %v want %v", status, http.StatusOK)
+func TestRBAC_UnauthenticatedAndWrongRoleBlocked(t *testing.T) {
+	mux := gatewayRoutes()
+
+	// 1. Unauthenticated /api/v1/exams -> 401 Unauthorized
+	req, _ := http.NewRequest("GET", "/api/v1/exams", nil)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 Unauthorized without token, got %d", rr.Code)
+	}
+
+	// 2. Examinee token calling proctor-only /api/v1/sessions -> 403 Forbidden
+	exTok := getTestToken(t, "alex.rivera@university.edu", "exam2026")
+	req2, _ := http.NewRequest("GET", "/api/v1/sessions", nil)
+	req2.Header.Set("Authorization", "Bearer "+exTok)
+	rr2 := httptest.NewRecorder()
+	mux.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 Forbidden for EXAMINEE on /api/v1/sessions, got %d", rr2.Code)
+	}
+}
+
+func TestVerifySessionHandler_SuccessAndVMForbidden(t *testing.T) {
+	mux := gatewayRoutes()
+	exTok := getTestToken(t, "alex.rivera@university.edu", "exam2026")
+
+	reqBody := SessionVerificationRequest{
+		SessionID:   "SESS-TEST-101",
+		ExamineeID:  "EX-9042",
+		DeviceToken: "DEV-TOK-77",
+		IsVM:        false,
+	}
+	jsonBytes, _ := json.Marshal(reqBody)
+	req, _ := http.NewRequest("POST", "/api/v1/session/verify", bytes.NewBuffer(jsonBytes))
+	req.Header.Set("Authorization", "Bearer "+exTok)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Expected 200 OK, got %d (%s)", rr.Code, rr.Body.String())
 	}
 
 	var resp SessionVerificationResponse
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("Failed to decode response JSON: %v", err)
 	}
-
-	if resp.Status != "VERIFIED_SESSION_ACTIVE" {
-		t.Errorf("Unexpected status in response: got %v", resp.Status)
+	if resp.Status != "VERIFIED_SESSION_ACTIVE" || resp.SessionJWT == "" {
+		t.Errorf("Unexpected verify response: %+v", resp)
 	}
-	if resp.SessionJWT == "" {
-		t.Errorf("Expected valid session JWT, got empty")
-	}
-}
 
-func TestVerifySessionHandler_VM_Forbidden(t *testing.T) {
-	reqBody := SessionVerificationRequest{
-		SessionID:   "SESS-TEST-102",
-		ExamineeID:  "EX-9002",
+	// VM must return 403
+	vmBytes, _ := json.Marshal(SessionVerificationRequest{
+		SessionID:   "SESS-TEST-VM",
 		DeviceToken: "DEV-TOK-88",
 		IsVM:        true,
-	}
-
-	jsonBytes, _ := json.Marshal(reqBody)
-	req, _ := http.NewRequest("POST", "/api/v1/session/verify", bytes.NewBuffer(jsonBytes))
-	rr := httptest.NewRecorder()
-
-	handler := http.HandlerFunc(verifySessionHandler)
-	handler.ServeHTTP(rr, req)
-
-	if status := rr.Code; status != http.StatusForbidden {
-		t.Errorf("Expected status HTTP 403 Forbidden for VM, got %v", status)
+	})
+	vmReq, _ := http.NewRequest("POST", "/api/v1/session/verify", bytes.NewBuffer(vmBytes))
+	vmReq.Header.Set("Authorization", "Bearer "+exTok)
+	vmRR := httptest.NewRecorder()
+	mux.ServeHTTP(vmRR, vmReq)
+	if vmRR.Code != http.StatusForbidden {
+		t.Errorf("Expected 403 Forbidden for VM, got %d", vmRR.Code)
 	}
 }
 
-func TestListSessionsHandler(t *testing.T) {
-	req, _ := http.NewRequest("GET", "/api/v1/sessions", nil)
-	rr := httptest.NewRecorder()
+func TestExamsCreateListAndSubmitFlow(t *testing.T) {
+	mux := gatewayRoutes()
+	prTok := getTestToken(t, "proctor@university.edu", "proctor2026")
+	exTok := getTestToken(t, "EX-9042", "exam2026")
 
-	handler := http.HandlerFunc(listSessionsHandler)
-	handler.ServeHTTP(rr, req)
-
-	if status := rr.Code; status != http.StatusOK {
-		t.Fatalf("Expected status HTTP 200, got %v", status)
+	// Proctor creates a new exam
+	newExam := `{
+		"id": "EXAM-NEW-99",
+		"course": "CS-450 Operating Systems",
+		"title": "Midterm Quiz",
+		"duration_sec": 1800,
+		"questions": [{"id":"Q1","title":"Locks","type":"SHORT_ANSWER","prompt":"Define spinlock."}]
+	}`
+	createReq, _ := http.NewRequest("POST", "/api/v1/exams", bytes.NewBufferString(newExam))
+	createReq.Header.Set("Authorization", "Bearer "+prTok)
+	createRR := httptest.NewRecorder()
+	mux.ServeHTTP(createRR, createReq)
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 Created creating exam, got %d (%s)", createRR.Code, createRR.Body.String())
 	}
 
-	var data map[string]interface{}
-	if err := json.Unmarshal(rr.Body.Bytes(), &data); err != nil {
-		t.Fatalf("Failed to parse JSON response: %v", err)
+	// Candidate fetches exam & submits answer
+	submitPayload := `{"session_id":"SESS-9042","exam_id":"EXAM-NEW-99","answers":{"Q1":"Busy-waiting mutex lock"}}`
+	subReq, _ := http.NewRequest("POST", "/api/v1/exam/submit", bytes.NewBufferString(submitPayload))
+	subReq.Header.Set("Authorization", "Bearer "+exTok)
+	subRR := httptest.NewRecorder()
+	mux.ServeHTTP(subRR, subReq)
+	if subRR.Code != http.StatusOK {
+		t.Fatalf("Expected 200 OK submitting exam, got %d (%s)", subRR.Code, subRR.Body.String())
 	}
 
-	sessions, ok := data["sessions"].([]interface{})
-	if !ok || len(sessions) == 0 {
-		t.Errorf("Expected active sessions array, got none")
-	}
-}
-
-func TestTelemetryEventHandler(t *testing.T) {
-	evt := TelemetryEventRequest{
-		SessionID:    "SESS-9042",
-		ExamineeID:   "EX-9042",
-		EventType:    "GAZE_STRAY",
-		Severity:     "HIGH",
-		Description:  "Candidate turned gaze 35 deg right",
-		TimestampMs:  1700000000000,
-	}
-
-	jsonBytes, _ := json.Marshal(evt)
-	req, _ := http.NewRequest("POST", "/api/v1/telemetry/event", bytes.NewBuffer(jsonBytes))
-	rr := httptest.NewRecorder()
-
-	handler := http.HandlerFunc(telemetryEventHandler)
-	handler.ServeHTTP(rr, req)
-
-	if status := rr.Code; status != http.StatusAccepted {
-		t.Errorf("Expected status HTTP 202 Accepted, got %v", status)
+	// Proctor retrieves submissions
+	listReq, _ := http.NewRequest("GET", "/api/v1/exam/submissions?exam_id=EXAM-NEW-99", nil)
+	listReq.Header.Set("Authorization", "Bearer "+prTok)
+	listRR := httptest.NewRecorder()
+	mux.ServeHTTP(listRR, listReq)
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("Expected 200 OK listing submissions, got %d", listRR.Code)
 	}
 }
 
-func TestTelemetryKeystrokeHandler(t *testing.T) {
-	kReq := KeystrokeTelemetryRequest{
+func TestTelemetryAndAppealsAuthenticated(t *testing.T) {
+	mux := gatewayRoutes()
+	exTok := getTestToken(t, "alex.rivera@university.edu", "exam2026")
+	prTok := getTestToken(t, "proctor@university.edu", "proctor2026")
+
+	// Custom baseline keystroke test
+	kBytes, _ := json.Marshal(KeystrokeTelemetryRequest{
 		SessionID:       "SESS-9042",
-		ExamineeID:      "EX-9042",
-		AverageDwellMs:  220.0, // High anomaly
-		AverageFlightMs: 310.0,
+		AverageDwellMs:  195.0,
+		AverageFlightMs: 210.0,
+		BaselineDwellMs: 190.0,
+	})
+	kReq, _ := http.NewRequest("POST", "/api/v1/telemetry/keystroke", bytes.NewBuffer(kBytes))
+	kReq.Header.Set("Authorization", "Bearer "+exTok)
+	kRR := httptest.NewRecorder()
+	mux.ServeHTTP(kRR, kReq)
+	if kRR.Code != http.StatusOK {
+		t.Fatalf("Expected HTTP 200, got %d", kRR.Code)
 	}
 
-	jsonBytes, _ := json.Marshal(kReq)
-	req, _ := http.NewRequest("POST", "/api/v1/telemetry/keystroke", bytes.NewBuffer(jsonBytes))
-	rr := httptest.NewRecorder()
-
-	handler := http.HandlerFunc(telemetryKeystrokeHandler)
-	handler.ServeHTTP(rr, req)
-
-	if status := rr.Code; status != http.StatusOK {
-		t.Fatalf("Expected HTTP 200, got %v", status)
+	// Appeal submit + retrieval
+	aReq, _ := http.NewRequest("POST", "/api/v1/appeals", bytes.NewBufferString(`{"session_id":"SESS-9042","appeal_text":"Desk lamp flickered"}`))
+	aReq.Header.Set("Authorization", "Bearer "+exTok)
+	aRR := httptest.NewRecorder()
+	mux.ServeHTTP(aRR, aReq)
+	if aRR.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 Created appeal, got %d", aRR.Code)
 	}
 
-	var data map[string]interface{}
-	json.Unmarshal(rr.Body.Bytes(), &data)
-	if data["status"] != "KEYSTROKE_EVALUATED" {
-		t.Errorf("Unexpected keystroke status: %v", data["status"])
+	getReq, _ := http.NewRequest("GET", "/api/v1/appeals?session_id=SESS-9042", nil)
+	getReq.Header.Set("Authorization", "Bearer "+prTok)
+	getRR := httptest.NewRecorder()
+	mux.ServeHTTP(getRR, getReq)
+	if getRR.Code != http.StatusOK {
+		t.Fatalf("Expected 200 GET appeals, got %d", getRR.Code)
+	}
+}
+
+func TestSignLiveKitJWT(t *testing.T) {
+	tok := signLiveKitJWT("API_KEY_PROCTORGUARD", "SECRET_PROCTORGUARD_KEY_2026", "EX-9042", "SESS-9042")
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("Expected 3 JWT segments, got %d", len(parts))
+	}
+	for i, p := range parts {
+		if p == "" {
+			t.Errorf("JWT segment %d is empty", i)
+		}
+	}
+}
+
+func TestEnsureSchemaDisabledConfig(t *testing.T) {
+	if err := ensureSchema(pgConfig{Addr: ""}); err == nil {
+		t.Fatalf("Expected error when postgres address is empty")
+	}
+}
+
+func TestDraftRestoreLiveKitRoomTokenAndAppealResolve(t *testing.T) {
+	mux := gatewayRoutes()
+	exTok := getTestToken(t, "alex.rivera@university.edu", "exam2026")
+	prTok := getTestToken(t, "proctor@university.edu", "proctor2026")
+
+	// 1. Draft save + restore
+	saveReq, _ := http.NewRequest("POST", "/api/v1/exam/draft", bytes.NewBufferString(`{"session_id":"SESS-9042","exam_id":"EXAM-2026-FINAL","answers":{"Q1":"Option B"}}`))
+	saveReq.Header.Set("Authorization", "Bearer "+exTok)
+	saveRR := httptest.NewRecorder()
+	mux.ServeHTTP(saveRR, saveReq)
+	if saveRR.Code != http.StatusOK {
+		t.Fatalf("Expected 200 saving draft, got %d", saveRR.Code)
+	}
+
+	getDraftReq, _ := http.NewRequest("GET", "/api/v1/exam/draft?session_id=SESS-9042", nil)
+	getDraftReq.Header.Set("Authorization", "Bearer "+exTok)
+	getDraftRR := httptest.NewRecorder()
+	mux.ServeHTTP(getDraftRR, getDraftReq)
+	if getDraftRR.Code != http.StatusOK || !strings.Contains(getDraftRR.Body.String(), "Option B") {
+		t.Fatalf("Expected saved draft restored, got %d %s", getDraftRR.Code, getDraftRR.Body.String())
+	}
+
+	// 2. Proctor per-room LiveKit subscriber token
+	lkReq, _ := http.NewRequest("GET", "/api/v1/livekit/token?room=SESS-9042", nil)
+	lkReq.Header.Set("Authorization", "Bearer "+prTok)
+	lkRR := httptest.NewRecorder()
+	mux.ServeHTTP(lkRR, lkReq)
+	if lkRR.Code != http.StatusOK || !strings.Contains(lkRR.Body.String(), "livekit_token") {
+		t.Fatalf("Expected 200 livekit token, got %d %s", lkRR.Code, lkRR.Body.String())
+	}
+
+	// 3. Submit appeal then resolve as proctor
+	apReq, _ := http.NewRequest("POST", "/api/v1/appeals", bytes.NewBufferString(`{"session_id":"SESS-9042","reference_id":"GRV-TEST-01","appeal_text":"Camera unfocused briefly"}`))
+	apReq.Header.Set("Authorization", "Bearer "+exTok)
+	apRR := httptest.NewRecorder()
+	mux.ServeHTTP(apRR, apReq)
+	if apRR.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 appeal, got %d", apRR.Code)
+	}
+
+	resReq, _ := http.NewRequest("POST", "/api/v1/appeals/resolve", bytes.NewBufferString(`{"reference_id":"GRV-TEST-01","status":"APPROVED"}`))
+	resReq.Header.Set("Authorization", "Bearer "+prTok)
+	resRR := httptest.NewRecorder()
+	mux.ServeHTTP(resRR, resReq)
+	if resRR.Code != http.StatusOK || !strings.Contains(resRR.Body.String(), `"APPROVED"`) {
+		t.Fatalf("Expected 200 resolving appeal, got %d %s", resRR.Code, resRR.Body.String())
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,7 +62,13 @@ func TestFusionEngine_EvidenceBundle(t *testing.T) {
 
 func TestFusionEngine_Intervene(t *testing.T) {
 	engine := NewFusionEngine()
-	_ = engine.activeStates["SESS-9042"]
+	engine.RegisterSession(SessionRegisterRequest{
+		SessionID:    "SESS-9042",
+		ExamineeID:   "EX-9042",
+		ExamineeName: "Alex Rivera",
+		Course:       "CS-401 Distributed Systems",
+	})
+	routes := engine.routes()
 
 	interveneReq := map[string]string{
 		"session_id":  "SESS-9042",
@@ -73,34 +80,108 @@ func TestFusionEngine_Intervene(t *testing.T) {
 
 	req, _ := http.NewRequest("POST", "/api/v1/fusion/intervene", bytes.NewBuffer(body))
 	rr := httptest.NewRecorder()
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SessionID  string `json:"session_id"`
-			Action     string `json:"action"`
-			Reason     string `json:"reason"`
-			ExaminerID string `json:"examiner_id"`
-		}
-		json.NewDecoder(r.Body).Decode(&req)
-		engine.mu.Lock()
-		state := engine.activeStates[req.SessionID]
-		state.Interventions = append(state.Interventions, Intervention{
-			Action:      req.Action,
-			Reason:      req.Reason,
-			ExaminerID:  req.ExaminerID,
-			TimestampMs: time.Now().UnixMilli(),
-		})
-		engine.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "INTERVENTION_RECORDED"})
-	})
-
-	handler.ServeHTTP(rr, req)
+	routes.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", rr.Code)
+		t.Errorf("Expected 200 OK, got %d (%s)", rr.Code, rr.Body.String())
 	}
 
 	if len(engine.activeStates["SESS-9042"].Interventions) != 1 {
 		t.Errorf("Expected 1 intervention recorded")
+	}
+
+	badReq, _ := http.NewRequest("POST", "/api/v1/fusion/intervene", bytes.NewBufferString(`{"session_id":"SESS-9042","action":"INVALID"}`))
+	badRR := httptest.NewRecorder()
+	routes.ServeHTTP(badRR, badReq)
+	if badRR.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400 BadRequest for invalid action, got %d", badRR.Code)
+	}
+}
+
+func TestFusionEngine_RegisterSessionRoute(t *testing.T) {
+	engine := NewFusionEngine()
+	routes := engine.routes()
+
+	payload := `{"session_id":"SESS-7777","examinee_id":"EX-7777","examinee_name":"Priya Nair","course":"CS-502 Systems"}`
+	req, _ := http.NewRequest("POST", "/api/v1/fusion/session/register", bytes.NewBufferString(payload))
+	rr := httptest.NewRecorder()
+	routes.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Expected 200 OK, got %d", rr.Code)
+	}
+
+	bundle, err := engine.GenerateEvidenceBundle("SESS-7777")
+	if err != nil {
+		t.Fatalf("Expected registered session bundle, got error: %v", err)
+	}
+	if bundle.ExamineeName != "Priya Nair" {
+		t.Errorf("Expected ExamineeName Priya Nair, got %s", bundle.ExamineeName)
+	}
+}
+
+func TestFusionEngine_ConcurrentIngestAndEvidence(t *testing.T) {
+	engine := NewFusionEngine()
+	engine.RegisterSession(SessionRegisterRequest{
+		SessionID:    "SESS-9042",
+		ExamineeID:   "EX-9042",
+		ExamineeName: "Alex Rivera",
+		Course:       "CS-401 Distributed Systems",
+	})
+	done := make(chan bool, 2)
+
+	go func() {
+		for i := 0; i < 50; i++ {
+			engine.IngestEvent(AnomalyEvent{
+				SessionID:   "SESS-9042",
+				ExamineeID:  "EX-9042",
+				EventType:   "GAZE_STRAY",
+				Weight:      0.4,
+				TimestampMs: time.Now().UnixMilli(),
+			})
+		}
+		done <- true
+	}()
+
+	go func() {
+		for i := 0; i < 50; i++ {
+			if _, err := engine.GenerateEvidenceBundle("SESS-9042"); err != nil {
+				t.Errorf("Unexpected error generating bundle: %v", err)
+			}
+		}
+		done <- true
+	}()
+
+	<-done
+	<-done
+}
+
+func TestFusionEngine_MinioSignedPut(t *testing.T) {
+	var gotAuth, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	code := minioSignedPut(srv.URL, "minio_admin", "minio_secure_pass", "/proctorguard-evidence/bundles/test.json", []byte(`{"ok":true}`), "application/json")
+	if code != http.StatusOK {
+		t.Fatalf("Expected 200 OK, got %d", code)
+	}
+	if !strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 Credential=minio_admin/") {
+		t.Errorf("Unexpected SigV4 Authorization header: %s", gotAuth)
+	}
+	if gotPath != "/proctorguard-evidence/bundles/test.json" {
+		t.Errorf("Unexpected path: %s", gotPath)
+	}
+}
+
+func TestTimescaleEscapeAndPBKDF2(t *testing.T) {
+	escaped := pgEscapeLiteral("O'Reilly\x00")
+	if escaped != "'O''Reilly'" {
+		t.Fatalf("Unexpected escaped literal: %s", escaped)
+	}
+	dk := pbkdf2SHA256([]byte("pencil"), []byte("salt"), 4096)
+	if len(dk) != 32 {
+		t.Fatalf("Expected 32-byte derived key, got %d", len(dk))
 	}
 }
