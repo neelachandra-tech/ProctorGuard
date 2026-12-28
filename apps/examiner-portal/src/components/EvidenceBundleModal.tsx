@@ -7,6 +7,7 @@ interface EvidenceBundleModalProps {
   bundle: EvidenceBundle | null;
   livekitToken?: string;
   examinerId?: string;
+  archivedBundleCount?: number;
   onClose: () => void;
 }
 
@@ -14,6 +15,7 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
   bundle,
   livekitToken,
   examinerId = 'PR-809',
+  archivedBundleCount = 0,
   onClose,
 }) => {
   const [decision, setDecision] = useState<'NONE' | 'APPROVED' | 'INTERVIEW' | 'INVALIDATED'>('NONE');
@@ -139,6 +141,7 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
               </div>
               <p className="text-xs text-slate-400 font-mono">
                 {bundle.examineeName} ({bundle.examineeId}) • Session: {bundle.sessionID}
+                {archivedBundleCount > 0 ? ` • ${archivedBundleCount} archived snapshot(s)` : ''}
               </p>
             </div>
           </div>

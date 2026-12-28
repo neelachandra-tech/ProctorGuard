@@ -218,6 +218,13 @@ func TestFusionEngine_AutoBundleOnCriticalAndContentHash(t *testing.T) {
 		t.Fatalf("Expected automatic MinIO EvidenceBundle PUT on CRITICAL risk")
 	}
 
+	req, _ := http.NewRequest("GET", "/api/v1/fusion/bundles?session_id=SESS-CRIT", nil)
+	rr := httptest.NewRecorder()
+	engine.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"total":1`) {
+		t.Fatalf("Expected 1 archived bundle for SESS-CRIT, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
 	// Verify hash changes when event content changes at identical metadata/timestamp
 	snapA := &AnomalyState{
 		SessionID:    "SESS-H",

@@ -182,6 +182,32 @@ export async function fetchEvidenceBundleFromBackend(sessionId: string): Promise
   }
 }
 
+export interface ArchivedBundleSummary {
+  bundle_id: string;
+  session_id: string;
+  examinee_id: string;
+  integrity_hash_sha256: string;
+  risk_score: number;
+  threat_status: 'CLEAR' | 'SUSPICIOUS' | 'CRITICAL';
+  total_events: number;
+  object_storage_key?: string;
+  generated_at_ms: number;
+}
+
+export async function fetchArchivedBundles(sessionId?: string): Promise<ArchivedBundleSummary[]> {
+  try {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    const res = await fetch(`${GATEWAY_URL}/api/v1/fusion/bundles${qs}`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return data.bundles || [];
+  } catch {
+    return [];
+  }
+}
+
 export async function submitIntervention(
   sessionId: string,
   action: 'WARN' | 'PAUSE' | 'TERMINATE',

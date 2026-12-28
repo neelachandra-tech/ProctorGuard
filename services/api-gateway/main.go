@@ -1178,7 +1178,7 @@ func fusionReverseProxyHandler() http.HandlerFunc {
 
 		// Strict RBAC on Fusion proxy sub-routes
 		p := r.URL.Path
-		if (p == "/api/v1/fusion/intervene" || p == "/api/v1/fusion/states") && claims.Role != "PROCTOR" {
+		if (p == "/api/v1/fusion/intervene" || p == "/api/v1/fusion/states" || p == "/api/v1/fusion/bundles") && claims.Role != "PROCTOR" {
 			w.Header().Set("Content-Type", "application/json")
 			http.Error(w, `{"error":"forbidden_proctor_required"}`, http.StatusForbidden)
 			return

@@ -40,13 +40,16 @@ static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static EVENT_BUFFER: Mutex<Option<VecDeque<KeystrokeEvent>>> = Mutex::new(None);
 
+pub(crate) fn is_key_blocked(key_code: u32, alt_down: bool) -> bool {
+    matches!(key_code, 91 | 92 | 44) || (matches!(key_code, 9 | 27) && alt_down)
+}
+
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 && HOOK_ACTIVE.load(Ordering::SeqCst) {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0;
-        let blocked = matches!(kb.vkCode, 91 | 92 | 44) || (matches!(kb.vkCode, 9 | 27) && alt_down);
-        if blocked {
+        if is_key_blocked(kb.vkCode, alt_down) {
             return 1;
         }
     }
@@ -116,12 +119,7 @@ pub fn record_keystroke_sample(
     dwell_time_ms: Option<f64>,
     flight_time_ms: Option<f64>,
 ) -> KeystrokeEvent {
-    // Check blocked keys: 9 (Tab), 91 (Win Left), 92 (Win Right), 18 (Alt), 27 (Esc), 44 (PrintScreen)
-    let is_blocked = match key_code {
-        91 | 92 => true, // Windows Keys
-        44 => true,     // PrintScreen
-        _ => false,
-    };
+    let is_blocked = is_key_blocked(key_code, false);
 
     let evt = KeystrokeEvent {
         key_code,
@@ -188,5 +186,22 @@ pub fn calculate_dynamics_profile(events: &[KeystrokeEvent], baseline_dwell: f64
         dwell_variance: dwell_var,
         total_events: events.len(),
         anomaly_score,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_restricted_keys_and_alt_combos() {
+        assert!(is_key_blocked(91, false));
+        assert!(is_key_blocked(92, false));
+        assert!(is_key_blocked(44, false));
+        assert!(is_key_blocked(9, true));
+        assert!(is_key_blocked(27, true));
+        assert!(!is_key_blocked(9, false));
+        assert!(!is_key_blocked(27, false));
+        assert!(!is_key_blocked(65, false));
     }
 }

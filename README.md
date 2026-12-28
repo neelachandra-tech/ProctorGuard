@@ -112,6 +112,7 @@ npm run dev:examiner  # Standalone Examiner Portal (http://localhost:5174)
   - `GET  /api/v1/fusion/states` (Real-time active candidate threat grid)
   - `GET  /api/v1/fusion/state?session_id=...` (Single session risk status)
   - `GET  /api/v1/fusion/evidence?session_id=...` (Cryptographic SHA-256 evidence bundle)
+  - `GET  /api/v1/fusion/bundles?session_id=...` (`PROCTOR`: List archived `EvidenceBundle` snapshots from memory/TimescaleDB)
   - `POST /api/v1/fusion/intervene` (Examiner actions: WARN, PAUSE, TERMINATE)
   - `GET  /api/v1/fusion/stream` (Live Server-Sent Events stream for examiner portal)
 - **AI Vision Worker (`:8082`)**:
