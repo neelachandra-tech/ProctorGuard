@@ -960,7 +960,27 @@ func (fe *FusionEngine) routes() *http.ServeMux {
 	return mux
 }
 
+func validateProductionSecrets() error {
+	if strings.ToLower(os.Getenv("PROCTORGUARD_ENV")) != "production" {
+		return nil
+	}
+	required := []string{"MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "TIMESCALE_PASSWORD"}
+	var missing []string
+	for _, key := range required {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required production secrets: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func main() {
+	if err := validateProductionSecrets(); err != nil {
+		log.Fatalf("[Fusion Engine] %v", err)
+	}
 	engine := NewFusionEngine()
 	fmt.Println("[Fusion Engine] Temporal decay anomaly engine & SSE listening on :8081...")
 	log.Fatal(http.ListenAndServe(":8081", engine.routes()))

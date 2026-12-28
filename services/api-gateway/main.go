@@ -1242,7 +1242,27 @@ func gatewayRoutes() *http.ServeMux {
 	return mux
 }
 
+func validateProductionSecrets() error {
+	if strings.ToLower(os.Getenv("PROCTORGUARD_ENV")) != "production" {
+		return nil
+	}
+	required := []string{"AUTH_JWT_SECRET", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"}
+	var missing []string
+	for _, key := range required {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required production secrets: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func main() {
+	if err := validateProductionSecrets(); err != nil {
+		log.Fatalf("[API Gateway] %v", err)
+	}
 	seedDefaultData()
 	hydrateRegistryFromPostgres()
 
