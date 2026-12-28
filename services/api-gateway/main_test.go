@@ -250,3 +250,23 @@ func TestDraftRestoreLiveKitRoomTokenAndAppealResolve(t *testing.T) {
 		t.Fatalf("Expected 200 resolving appeal, got %d %s", resRR.Code, resRR.Body.String())
 	}
 }
+
+func TestValidateProductionSecrets(t *testing.T) {
+	t.Setenv("PROCTORGUARD_ENV", "development")
+	if err := validateProductionSecrets(); err != nil {
+		t.Fatalf("Expected nil in development mode, got %v", err)
+	}
+	t.Setenv("PROCTORGUARD_ENV", "production")
+	t.Setenv("AUTH_JWT_SECRET", "")
+	t.Setenv("LIVEKIT_API_KEY", "")
+	t.Setenv("LIVEKIT_API_SECRET", "")
+	if err := validateProductionSecrets(); err == nil {
+		t.Fatalf("Expected error when required production secrets are missing")
+	}
+	t.Setenv("AUTH_JWT_SECRET", "test-jwt-secret")
+	t.Setenv("LIVEKIT_API_KEY", "test-lk-key")
+	t.Setenv("LIVEKIT_API_SECRET", "test-lk-secret")
+	if err := validateProductionSecrets(); err != nil {
+		t.Fatalf("Expected nil when production secrets are set, got %v", err)
+	}
+}

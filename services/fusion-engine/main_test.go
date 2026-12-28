@@ -248,3 +248,23 @@ func TestFusionEngine_AutoBundleOnCriticalAndContentHash(t *testing.T) {
 		t.Fatalf("Expected SHA-256 hash to depend on bundle event contents")
 	}
 }
+
+func TestValidateProductionSecrets(t *testing.T) {
+	t.Setenv("PROCTORGUARD_ENV", "development")
+	if err := validateProductionSecrets(); err != nil {
+		t.Fatalf("Expected nil in development mode, got %v", err)
+	}
+	t.Setenv("PROCTORGUARD_ENV", "production")
+	t.Setenv("MINIO_ACCESS_KEY", "")
+	t.Setenv("MINIO_SECRET_KEY", "")
+	t.Setenv("TIMESCALE_PASSWORD", "")
+	if err := validateProductionSecrets(); err == nil {
+		t.Fatalf("Expected error when required production secrets are missing")
+	}
+	t.Setenv("MINIO_ACCESS_KEY", "prod-access")
+	t.Setenv("MINIO_SECRET_KEY", "prod-secret")
+	t.Setenv("TIMESCALE_PASSWORD", "prod-pg-pass")
+	if err := validateProductionSecrets(); err != nil {
+		t.Fatalf("Expected nil when production secrets are set, got %v", err)
+	}
+}

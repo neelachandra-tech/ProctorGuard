@@ -138,6 +138,7 @@ ProctorGuard/
 │   ├── ai-vision-worker/    # Python ONNX facenet.onnx Box + 16x16 Sobel + Box Gaze Worker
 │   ├── ai-audio-worker/     # Python ONNX Silero VAD + 1024-pt FFT Whisper Worker
 │   ├── ai-nlp-collusion/    # Python ONNX DeBERTa-v3 (768-d) Text Collusion Worker
+│   ├── requirements.txt     # Shared Python worker dependencies (matches CI)
 │   └── test_workers.py      # AI Worker Unit Test Suite
 ├── infra/
 │   ├── db/init.sql          # TimescaleDB Audit & Evidence Schema
@@ -146,11 +147,17 @@ ProctorGuard/
 ├── scripts/
 │   ├── download_models.py   # ONNX Model Weight Manager
 │   ├── evaluate_benchmarks.py # Offline Evaluation Harness (user-supplied datasets)
+│   ├── smoke_test_e2e.py    # End-to-End Live Stack Smoke Test
 │   ├── run_backend_tests.py # Go Backend Vet & Test Runner (with Docker fallback)
 │   └── start_platform.py    # Unified 7-Tier Platform Orchestrator
 ├── package.json
 └── README.md
 ```
+
+### Production Environment Secrets
+Set `PROCTORGUARD_ENV=production` to enforce startup secret validation (services fail fast if any required variable is unset):
+- **API Gateway (`:8080`):** `AUTH_JWT_SECRET`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
+- **Fusion Engine (`:8081`):** `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `TIMESCALE_PASSWORD`
 
 ---
 

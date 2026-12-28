@@ -1,0 +1,5 @@
+numpy
+onnxruntime
+opencv-python-headless
+tokenizers<1.0
+kafka-python
