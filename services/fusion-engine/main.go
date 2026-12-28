@@ -73,16 +73,17 @@ type EvidenceBundle struct {
 }
 
 type FusionEngine struct {
-	mu             sync.RWMutex
-	decayLambda    float64 // Temporal decay factor: 0.00005 per ms (half-life ~13.8s)
-	activeStates   map[string]*AnomalyState
-	subscribers    map[chan *AnomalyState]bool
-	redisAddr      string
-	minioEndpoint  string
-	minioAccessKey string
-	minioSecretKey string
-	minioBucket    string
-	timescaleCfg   timescaleConfig
+	mu               sync.RWMutex
+	decayLambda      float64 // Temporal decay factor: 0.00005 per ms (half-life ~13.86s)
+	activeStates     map[string]*AnomalyState
+	lastAutoBundleMs map[string]int64
+	subscribers      map[chan *AnomalyState]bool
+	redisAddr        string
+	minioEndpoint    string
+	minioAccessKey   string
+	minioSecretKey   string
+	minioBucket      string
+	timescaleCfg     timescaleConfig
 }
 
 func resolveRedisAddr() string {
@@ -398,15 +399,16 @@ func (fe *FusionEngine) hydrateFromTimescale() {
 
 func NewFusionEngine() *FusionEngine {
 	fe := &FusionEngine{
-		decayLambda:    0.00005,
-		activeStates:   make(map[string]*AnomalyState),
-		subscribers:    make(map[chan *AnomalyState]bool),
-		redisAddr:      resolveRedisAddr(),
-		minioEndpoint:  envOrDefault("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
-		minioAccessKey: envOrDefault("MINIO_ACCESS_KEY", "minio_admin"),
-		minioSecretKey: envOrDefault("MINIO_SECRET_KEY", "minio_secure_pass"),
-		minioBucket:    envOrDefault("MINIO_BUCKET", "proctorguard-evidence"),
-		timescaleCfg:   resolveTimescaleConfig(),
+		decayLambda:      0.00005,
+		activeStates:     make(map[string]*AnomalyState),
+		lastAutoBundleMs: make(map[string]int64),
+		subscribers:      make(map[chan *AnomalyState]bool),
+		redisAddr:        resolveRedisAddr(),
+		minioEndpoint:    envOrDefault("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
+		minioAccessKey:   envOrDefault("MINIO_ACCESS_KEY", "minio_admin"),
+		minioSecretKey:   envOrDefault("MINIO_SECRET_KEY", "minio_secure_pass"),
+		minioBucket:      envOrDefault("MINIO_BUCKET", "proctorguard-evidence"),
+		timescaleCfg:     resolveTimescaleConfig(),
 	}
 
 	fe.hydrateFromTimescale()
@@ -556,7 +558,7 @@ func (fe *FusionEngine) IngestEvent(event AnomalyEvent) *AnomalyState {
 	}
 
 	// Normalize risk score to 0.0 - 1.0 (clamped) with beta = 3.0
-	state.RiskScore = math.Min(1.0, math.Round((cumulativeRisk/3.0)*100)/100)
+	state.RiskScore = math.Min(1.0, math.Round((cumulativeRisk/3.0)*10000)/10000)
 	state.LastUpdateMs = now
 
 	if state.RiskScore >= 0.70 {
@@ -569,12 +571,51 @@ func (fe *FusionEngine) IngestEvent(event AnomalyEvent) *AnomalyState {
 
 	snapshot := cloneState(state)
 
+	var autoBundle *EvidenceBundle
+	if snapshot.ThreatStatus == "CRITICAL" {
+		if fe.lastAutoBundleMs == nil {
+			fe.lastAutoBundleMs = make(map[string]int64)
+		}
+		if now-fe.lastAutoBundleMs[snapshot.SessionID] >= 10000 {
+			fe.lastAutoBundleMs[snapshot.SessionID] = now
+			autoBundle = buildEvidenceBundle(snapshot, now)
+		}
+	}
+
 	// Broadcast snapshot to SSE listeners asynchronously
 	fe.broadcastLocked(snapshot)
 	fe.persistSnapshotAsync(snapshot)
 	fe.persistEventToTimescaleAsync(event, snapshot.RiskScore, snapshot.ThreatStatus)
+	if autoBundle != nil {
+		fe.archiveBundleToMinio(autoBundle)
+		fe.persistBundleToTimescaleAsync(autoBundle)
+	}
 
 	return snapshot
+}
+
+func buildEvidenceBundle(snapshot *AnomalyState, nowMs int64) *EvidenceBundle {
+	bundleID := fmt.Sprintf("EVD-%s-%d", snapshot.SessionID, nowMs%100000)
+	bundle := &EvidenceBundle{
+		BundleID:         bundleID,
+		SessionID:        snapshot.SessionID,
+		ExamineeID:       snapshot.ExamineeID,
+		ExamineeName:     snapshot.ExamineeName,
+		RiskScore:        snapshot.RiskScore,
+		ThreatStatus:     snapshot.ThreatStatus,
+		GeneratedAtMs:    nowMs,
+		TotalEvents:      len(snapshot.Events),
+		ObjectStorageKey: fmt.Sprintf("bundles/%s.json", bundleID),
+		Events:           snapshot.Events,
+		Interventions:    snapshot.Interventions,
+	}
+	canonicalBytes, err := json.Marshal(bundle)
+	if err != nil {
+		canonicalBytes = []byte(fmt.Sprintf("%s:%s:%.4f:%d:%d", snapshot.SessionID, snapshot.ExamineeID, snapshot.RiskScore, len(snapshot.Events), nowMs))
+	}
+	sum := sha256.Sum256(canonicalBytes)
+	bundle.IntegrityHashSHA256 = hex.EncodeToString(sum[:])
+	return bundle
 }
 
 func (fe *FusionEngine) GenerateEvidenceBundle(sessionID string) (*EvidenceBundle, error) {
@@ -588,26 +629,7 @@ func (fe *FusionEngine) GenerateEvidenceBundle(sessionID string) (*EvidenceBundl
 
 	snapshot := cloneState(state)
 	now := time.Now().UnixMilli()
-	rawString := fmt.Sprintf("%s:%s:%.4f:%d:%d", snapshot.SessionID, snapshot.ExamineeID, snapshot.RiskScore, len(snapshot.Events), now)
-	hasher := sha256.New()
-	hasher.Write([]byte(rawString))
-	hashHex := hex.EncodeToString(hasher.Sum(nil))
-
-	bundleID := fmt.Sprintf("EVD-%s-%d", snapshot.SessionID, now%100000)
-	bundle := &EvidenceBundle{
-		BundleID:            bundleID,
-		SessionID:           snapshot.SessionID,
-		ExamineeID:          snapshot.ExamineeID,
-		ExamineeName:        snapshot.ExamineeName,
-		IntegrityHashSHA256: hashHex,
-		RiskScore:           snapshot.RiskScore,
-		ThreatStatus:        snapshot.ThreatStatus,
-		GeneratedAtMs:       now,
-		TotalEvents:         len(snapshot.Events),
-		ObjectStorageKey:    fmt.Sprintf("bundles/%s.json", bundleID),
-		Events:              snapshot.Events,
-		Interventions:       snapshot.Interventions,
-	}
+	bundle := buildEvidenceBundle(snapshot, now)
 
 	fe.archiveBundleToMinio(bundle)
 	fe.persistBundleToTimescaleAsync(bundle)

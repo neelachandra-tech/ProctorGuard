@@ -1,7 +1,7 @@
 """
 ProctorGuard AI Vision Worker
-FaceNet (512-d Facial Embedding Re-Auth) + L2CS-Net / SolvePnP Gaze Direction Estimator
-Kafka Topic: exam.frames -> Anomaly Output: fusion-engine API
+Face Bounding-Box Detection (facenet.onnx) + 16x16 Luminance/Sobel Descriptor + Box-Based Gaze Estimator
+Kafka Topic: exam.frames -> Anomaly Output: exam.anomalies / fusion-engine API
 """
 
 import base64
@@ -53,7 +53,7 @@ def _nms_boxes(boxes, scores, iou_thresh=0.3):
 
 class VisionProcessor:
     def __init__(self):
-        print("[AI Vision Worker] Initializing FaceNet 512-d ONNX pipeline & L2CS-Net Gaze Estimator...")
+        print("[AI Vision Worker] Initializing facenet.onnx detector, 16x16 luminance/Sobel descriptor & box-based gaze estimator...")
         self.gaze_yaw_threshold_deg = 25.0
         self.gaze_pitch_threshold_deg = 20.0
         self.gaze_min_duration_sec = 1.8
@@ -313,7 +313,7 @@ def forward_anomaly_to_fusion(anomaly):
     producer = _get_kafka_producer()
     if producer:
         try:
-            producer.send("exam.frames", value=json.dumps(anomaly).encode("utf-8"))
+            producer.send("exam.anomalies", value=json.dumps(anomaly).encode("utf-8"))
         except Exception:
             pass
     try:
@@ -325,6 +325,45 @@ def forward_anomaly_to_fusion(anomaly):
             pass
     except Exception:
         pass
+
+
+def start_kafka_consumer(topic="exam.frames"):
+    def _consume_loop():
+        try:
+            brokers = os.environ.get("KAFKA_BROKERS", "127.0.0.1:9092").split(",")
+            host, _, port_str = brokers[0].partition(":")
+            with socket.create_connection((host, int(port_str or 9092)), timeout=0.25):
+                pass
+            from kafka import KafkaConsumer
+            consumer = KafkaConsumer(
+                topic,
+                bootstrap_servers=brokers,
+                group_id="proctorguard-vision-worker",
+                auto_offset_reset="latest",
+                value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+            )
+            print(f"[AI Vision Worker] Kafka consumer subscribed to '{topic}'")
+            for msg in consumer:
+                payload = msg.value
+                if not isinstance(payload, dict) or "event_type" in payload:
+                    continue
+                res = processor.process_frame(
+                    examinee_id=payload.get("examinee_id", "EX-9042"),
+                    frame_id=payload.get("frame_id", 1),
+                    enrolled_face_embedding=payload.get("enrolled_face_embedding", [0.05] * 512),
+                    current_landmarks=payload.get("current_landmarks", []),
+                    gaze_vector=payload.get("gaze_vector", {}),
+                    current_face_embedding=payload.get("current_face_embedding"),
+                    image_b64=payload.get("image_b64"),
+                    gaze_duration_s=payload.get("gaze_duration_s"),
+                )
+                for a in res.get("anomalies", []):
+                    forward_anomaly_to_fusion(a)
+        except Exception:
+            pass
+
+    threading.Thread(target=_consume_loop, daemon=True).start()
+
 
 class VisionHTTPHandler(BaseHTTPRequestHandler):
     def _send_cors(self):
@@ -395,6 +434,7 @@ class VisionHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 def run_server(port=8082):
+    start_kafka_consumer("exam.frames")
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer(('0.0.0.0', port), VisionHTTPHandler)
     server.daemon_threads = True

@@ -163,7 +163,11 @@ export const ExamineeConsole: React.FC<ExamineeConsoleProps> = ({
         if (s.getAudioTracks().length > 0) {
           const Ctx = window.AudioContext || (window as any).webkitAudioContext;
           if (Ctx) {
-            audioCtx = new Ctx();
+            try {
+              audioCtx = new Ctx({ sampleRate: 16000 });
+            } catch {
+              audioCtx = new Ctx();
+            }
             const src = audioCtx.createMediaStreamSource(s);
             analyser = audioCtx.createAnalyser();
             analyser.fftSize = 1024;
@@ -248,9 +252,10 @@ export const ExamineeConsole: React.FC<ExamineeConsoleProps> = ({
         postAudioChunk({
           examineeId: profile.id,
           chunkId: chunkCounter++,
-          fftSpectrum: normalized,
+          fftSpectrum: [],
           enrolledPitchHz: profile.voice.pitchBaselineHz,
           audioSamples: Array.from(pcm, (v) => Number(v.toFixed(5))),
+          sampleRate: audioCtx ? audioCtx.sampleRate : 16000,
         }).then((aRes) => {
           if (!aRes) return;
           setIsWhispering(aRes.is_whispering);

@@ -103,6 +103,7 @@ class TestAIWorkers(unittest.TestCase):
         res = nlp_mod.detector.analyze_cross_examinee_submissions("Q-ESSAY-02", subs)
         self.assertTrue(res["onnx_active"])
         self.assertTrue(res["tokenizer_active"])
+        self.assertEqual(res["embedding_dim"], 768)
         self.assertEqual(len(res["flagged_collusion_pairs"]), 1)
         pair = res["flagged_collusion_pairs"][0]
         self.assertEqual(pair["examinee_a"], "EX-2004")
@@ -224,6 +225,32 @@ class TestAIWorkers(unittest.TestCase):
             v_srv.server_close()
             a_srv.shutdown()
             a_srv.server_close()
+
+    def test_audio_1024_fft_band_ratio(self):
+        t = np.arange(1024) / 16000.0
+        tone_440 = (np.sin(2 * np.pi * 440.0 * t) * 0.25).astype(np.float32).tolist()
+        ratio_low, spec_low = audio_mod.processor.compute_whisper_band_ratio_pcm(tone_440, sample_rate=16000)
+        self.assertIsNotNone(ratio_low)
+        self.assertEqual(len(spec_low), 64)
+        self.assertGreater(ratio_low, 0.90)
+
+        tone_2000 = (np.sin(2 * np.pi * 2000.0 * t) * 0.25).astype(np.float32).tolist()
+        ratio_high, _ = audio_mod.processor.compute_whisper_band_ratio_pcm(tone_2000, sample_rate=16000)
+        self.assertIsNotNone(ratio_high)
+        self.assertLess(ratio_high, 0.05)
+
+    def test_nlp_strict_collusion_threshold(self):
+        orig_compute = nlp_mod.detector.compute_embedding_similarity
+        try:
+            nlp_mod.detector.compute_embedding_similarity = lambda *_args, **_kwargs: 0.82
+            res_eq = nlp_mod.detector.analyze_cross_examinee_submissions("Q-BOUND", {"EX-1": "a", "EX-2": "b"})
+            self.assertEqual(len(res_eq["flagged_collusion_pairs"]), 0)
+
+            nlp_mod.detector.compute_embedding_similarity = lambda *_args, **_kwargs: 0.8201
+            res_gt = nlp_mod.detector.analyze_cross_examinee_submissions("Q-BOUND", {"EX-1": "a", "EX-2": "b"})
+            self.assertEqual(len(res_gt["flagged_collusion_pairs"]), 1)
+        finally:
+            nlp_mod.detector.compute_embedding_similarity = orig_compute
 
 
 if __name__ == "__main__":

@@ -215,7 +215,9 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
                 })}
               </div>
               <p className="text-[10px] text-slate-400 font-mono">
-                Off-screen dwell ratio: {offscreenGazePct}% ({bundle.gazeHeatmapData.length} tracked zone(s)).
+                {bundle.gazeHeatmapData.length > 0
+                  ? `Off-screen dwell ratio: ${offscreenGazePct}% (${bundle.gazeHeatmapData.length} tracked zone(s)).`
+                  : 'Raw frame coordinates not archived (event-only privacy bundle).'}
               </p>
             </div>
 
@@ -229,20 +231,30 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
                 <Activity className="w-4 h-4 text-rose-400" />
               </div>
               <div className="h-32 bg-slate-900 rounded-lg p-2 flex items-end justify-between border border-slate-800">
-                {bundle.audioSpectrumData.map((pt, idx) => (
-                  <div key={idx} className="flex flex-col items-center flex-1 mx-0.5">
-                    <div
-                      className="w-full bg-gradient-to-t from-cyan-500 to-rose-500 rounded-t"
-                      style={{ height: `${Math.max(15, (pt.dB + 60) * 2)}%` }}
-                    />
-                    <span className="text-[9px] font-mono text-slate-500 mt-1">{pt.freqHz}Hz</span>
+                {bundle.audioSpectrumData.length > 0 ? (
+                  bundle.audioSpectrumData.map((pt, idx) => (
+                    <div key={idx} className="flex flex-col items-center flex-1 mx-0.5">
+                      <div
+                        className="w-full bg-gradient-to-t from-cyan-500 to-rose-500 rounded-t"
+                        style={{ height: `${Math.max(15, (pt.dB + 60) * 2)}%` }}
+                      />
+                      <span className="text-[9px] font-mono text-slate-500 mt-1">{pt.freqHz}Hz</span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-[10px] font-mono text-slate-500">
+                    Raw audio not archived
                   </div>
-                ))}
+                )}
               </div>
               <p className="text-[10px] text-slate-400 font-mono">
-                {hasAudioFlag
-                  ? `Peak vocal energy at ${audioPeak.freqHz}Hz (${audioPeak.dB} dB) with speaker/whisper anomaly.`
-                  : `Peak ambient band ${audioPeak.freqHz}Hz (${audioPeak.dB} dB); voiceprint clear.`}
+                {bundle.audioSpectrumData.length > 0
+                  ? hasAudioFlag
+                    ? `Peak vocal energy at ${audioPeak.freqHz}Hz (${audioPeak.dB} dB) with speaker/whisper anomaly.`
+                    : `Peak ambient band ${audioPeak.freqHz}Hz (${audioPeak.dB} dB); voiceprint clear.`
+                  : hasAudioFlag
+                  ? 'Acoustic anomaly event(s) logged; raw audio kept in memory only.'
+                  : 'No raw audio clips persisted (GDPR/FERPA mode).'}
               </p>
             </div>
 
@@ -258,23 +270,31 @@ export const EvidenceBundleModal: React.FC<EvidenceBundleModalProps> = ({
                 </span>
               </div>
               <div className="h-32 bg-slate-900 rounded-lg p-3 flex items-center justify-between border border-slate-800 relative">
-                <svg className="w-full h-full text-cyan-400" viewBox="0 0 100 50">
-                  <polyline
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    points={polylinePoints}
-                  />
-                  {keystrokePts.map((pt, idx) => {
-                    if (!pt.isAnomaly) return null;
-                    const x = keystrokePts.length === 1 ? 50 : Math.round((idx / (keystrokePts.length - 1)) * 100);
-                    const y = Math.max(6, Math.min(44, Math.round(44 - (pt.flightMs / maxFlight) * 36)));
-                    return <circle key={idx} cx={x} cy={y} r="4" className="fill-rose-500 animate-ping" />;
-                  })}
-                </svg>
+                {bundle.keystrokeGraphPoints.length > 0 ? (
+                  <svg className="w-full h-full text-cyan-400" viewBox="0 0 100 50">
+                    <polyline
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      points={polylinePoints}
+                    />
+                    {keystrokePts.map((pt, idx) => {
+                      if (!pt.isAnomaly) return null;
+                      const x = keystrokePts.length === 1 ? 50 : Math.round((idx / (keystrokePts.length - 1)) * 100);
+                      const y = Math.max(6, Math.min(44, Math.round(44 - (pt.flightMs / maxFlight) * 36)));
+                      return <circle key={idx} cx={x} cy={y} r="4" className="fill-rose-500 animate-ping" />;
+                    })}
+                  </svg>
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-[10px] font-mono text-slate-500">
+                    Event digest only
+                  </div>
+                )}
               </div>
               <p className="text-[10px] text-slate-400 font-mono">
-                {keystrokePts.filter((p) => p.isAnomaly).length} anomalous keystroke window(s) across {keystrokePts.length} samples.
+                {bundle.keystrokeGraphPoints.length > 0
+                  ? `${keystrokePts.filter((p) => p.isAnomaly).length} anomalous keystroke window(s) across ${keystrokePts.length} samples.`
+                  : 'Raw keystroke timings not archived (see event trail below).'}
               </p>
             </div>
           </div>

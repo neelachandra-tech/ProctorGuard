@@ -24,14 +24,14 @@ MODELS = {
     "deberta": {
         "dir": "models/deberta",
         "file": "deberta_collusion.onnx",
-        "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx",
-        "description": "Transformer NLP Cosine Similarity & Text Collusion Model"
+        "url": "https://huggingface.co/microsoft/deberta-v3-base/resolve/518066aaa882111000dab9673a29b0c4a1263119/model.onnx",
+        "description": "Microsoft DeBERTa-v3-base ONNX (768-d) Collusion Embedding Model"
     },
     "deberta_tokenizer": {
         "dir": "models/deberta",
         "file": "tokenizer.json",
-        "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/tokenizer.json",
-        "description": "WordPiece Tokenizer Vocabulary for Transformer NLP Model"
+        "url": "https://huggingface.co/Xenova/DeBERTa-v3-base-mnli/resolve/main/tokenizer.json",
+        "description": "DeBERTa-v3 SentencePiece/Unigram Tokenizer (tokenizer.json)"
     }
 }
 

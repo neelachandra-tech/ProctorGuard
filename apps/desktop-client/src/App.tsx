@@ -35,6 +35,7 @@ export const App: React.FC = () => {
   const [livekitToken, setLivekitToken] = useState<string | undefined>(undefined);
   const [submissionId, setSubmissionId] = useState<string | undefined>(undefined);
   const [gatewayVerified, setGatewayVerified] = useState<boolean>(false);
+  const [entryBlockReason, setEntryBlockReason] = useState<string | null>(null);
 
   // Native Tauri v2 Kiosk Audit on startup
   useEffect(() => {
@@ -95,8 +96,30 @@ export const App: React.FC = () => {
   }, [stage, profile?.id, profile?.name]);
 
   const handleAuthenticated = async (user: AuthenticatedUser, exam: ExamDefinition, lkToken?: string) => {
+    setEntryBlockReason(null);
     const isVm = nativeSecurity?.hypervisor.is_vm ?? false;
-    const pnpAudited = nativeSecurity ? !nativeSecurity.driver_audit.has_blacklisted_drivers : true;
+    const hasVirtualDrivers = nativeSecurity?.driver_audit.has_blacklisted_drivers ?? false;
+    const pnpAudited = !hasVirtualDrivers;
+
+    if (isVm) {
+      setGatewayVerified(false);
+      setEntryBlockReason(
+        `CRITICAL_RISK_VM_DETECTED: Virtual machine hypervisor (${nativeSecurity?.hypervisor.vendor_id || 'Unknown'}) detected. Exam entry blocked.`
+      );
+      return;
+    }
+
+    if (hasVirtualDrivers) {
+      const flagged = (nativeSecurity?.driver_audit.devices || [])
+        .filter((d) => d.is_virtual)
+        .map((d) => d.name)
+        .join(', ');
+      setGatewayVerified(false);
+      setEntryBlockReason(
+        `REJECTED_VIRTUAL_DRIVER_DETECTED: Prohibited virtual camera/audio driver(s) detected (${flagged || 'virtual device'}). Exam entry blocked.`
+      );
+      return;
+    }
 
     const initialProfile: ExamineeProfile = {
       id: user.id,
@@ -129,13 +152,6 @@ export const App: React.FC = () => {
       pnpAudited,
     };
 
-    setAuthUser(user);
-    setSelectedExam(exam);
-    setProfile(initialProfile);
-    setViolations([]);
-    setSecurityScore(100);
-    setSubmissionId(undefined);
-
     const verifyRes = await verifySessionWithGateway({
       sessionId: `SESS-${user.id.replace('EX-', '')}`,
       examineeId: user.id,
@@ -145,6 +161,21 @@ export const App: React.FC = () => {
       deviceToken: isNativeKiosk ? `DEV-TAURI-${user.id}` : `DEV-WEB-${user.id}`,
       isVm,
     });
+
+    if (verifyRes.status === 'DENIED') {
+      setGatewayVerified(false);
+      setEntryBlockReason(
+        `Session verification denied by gateway (${verifyRes.error || 'ACCESS_DENIED_VM_DETECTED'}). Exam entry blocked.`
+      );
+      return;
+    }
+
+    setAuthUser(user);
+    setSelectedExam(exam);
+    setProfile(initialProfile);
+    setViolations([]);
+    setSecurityScore(100);
+    setSubmissionId(undefined);
     setGatewayVerified(Boolean(verifyRes.sessionJwt));
     setLivekitToken(verifyRes.livekitToken || lkToken);
     setStage('ENROLLMENT');
@@ -162,6 +193,7 @@ export const App: React.FC = () => {
     setProfile(null);
     setLivekitToken(undefined);
     setGatewayVerified(false);
+    setEntryBlockReason(null);
     setViolations([]);
     setSecurityScore(100);
     setStage('LOGIN');
@@ -262,7 +294,16 @@ export const App: React.FC = () => {
           }
         >
           {stage === 'LOGIN' && (
-            <CandidateLogin nativeSecurity={nativeSecurity} onAuthenticated={handleAuthenticated} />
+            <>
+              {entryBlockReason && (
+                <div className="max-w-md mx-auto mt-6 px-4">
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-xs font-mono text-rose-200">
+                    {entryBlockReason}
+                  </div>
+                </div>
+              )}
+              <CandidateLogin nativeSecurity={nativeSecurity} onAuthenticated={handleAuthenticated} />
+            </>
           )}
 
           {stage === 'ENROLLMENT' && profile && (
