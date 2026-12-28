@@ -50,10 +50,15 @@ class DeBERTaCollusionDetector:
         if os.path.isfile(tok_path):
             if HFTokenizer is not None:
                 try:
-                    self.hf_tokenizer = HFTokenizer.from_file(tok_path)
-                    self.hf_tokenizer.enable_truncation(max_length=128)
+                    tok = HFTokenizer.from_file(tok_path)
+                    if not hasattr(tok, "encode"):
+                        raise AttributeError("tokenizers.Tokenizer missing encode()")
+                    if hasattr(tok, "enable_truncation"):
+                        tok.enable_truncation(max_length=128)
+                    self.hf_tokenizer = tok
                     self.wordpiece_active = True
                 except Exception as exc:
+                    self.hf_tokenizer = None
                     print(f"[AI NLP Collusion Worker] HF tokenizer load warning: {exc}")
             if self.hf_tokenizer is None:
                 try:
