@@ -1,7 +1,7 @@
 """
-ProctorGuard AI DeBERTa NLP Collusion Detector & Vector Search Engine
-Transformer Embedding (DeBERTa-v3 / FAISS Vector Search) + Cosine Distance Matrix
-Kafka Topic: exam.submissions -> Output: Collusion Graph & Flagged Answer Pairs
+ProctorGuard AI DeBERTa-v3 NLP Collusion Detector
+Transformer Embedding (DeBERTa-v3-base, 768-d ONNX) + 3-gram Jaccard Similarity (alpha = 0.70)
+Kafka Topic: exam.submissions -> Anomaly Output: exam.anomalies / fusion-engine API
 """
 
 from collections import OrderedDict
@@ -25,14 +25,22 @@ except Exception:
     np = None
     ort = None
 
+try:
+    from tokenizers import Tokenizer as HFTokenizer
+except Exception:
+    HFTokenizer = None
+
 
 class DeBERTaCollusionDetector:
     def __init__(self):
-        print("[AI NLP Collusion Worker] Initializing DeBERTa-v3 ONNX transformer & FAISS Index...")
+        print("[AI NLP Collusion Worker] Initializing DeBERTa-v3 (768-d) ONNX transformer...")
         self.collusion_threshold = 0.82
         self.session = None
+        self.hf_tokenizer = None
         self.vocab = None
+        self.unigram_mode = False
         self.wordpiece_active = False
+        self.embedding_dim = 0
         self._emb_lock = threading.Lock()
         self._emb_cache = OrderedDict()
 
@@ -40,15 +48,37 @@ class DeBERTaCollusionDetector:
         model_path = os.path.join(base_dir, "deberta_collusion.onnx")
         tok_path = os.path.join(base_dir, "tokenizer.json")
         if os.path.isfile(tok_path):
-            try:
-                with open(tok_path, "r", encoding="utf-8") as f:
-                    tok_data = json.load(f)
-                vocab = tok_data.get("model", {}).get("vocab")
-                if isinstance(vocab, dict) and "[CLS]" in vocab:
-                    self.vocab = vocab
+            if HFTokenizer is not None:
+                try:
+                    tok = HFTokenizer.from_file(tok_path)
+                    if not hasattr(tok, "encode"):
+                        raise AttributeError("tokenizers.Tokenizer missing encode()")
+                    if hasattr(tok, "enable_truncation"):
+                        tok.enable_truncation(max_length=128)
+                    self.hf_tokenizer = tok
                     self.wordpiece_active = True
-            except Exception as exc:
-                print(f"[AI NLP Collusion Worker] Tokenizer load warning: {exc}")
+                except Exception as exc:
+                    self.hf_tokenizer = None
+                    print(f"[AI NLP Collusion Worker] HF tokenizer load warning: {exc}")
+            if self.hf_tokenizer is None:
+                try:
+                    with open(tok_path, "r", encoding="utf-8") as f:
+                        tok_data = json.load(f)
+                    raw_vocab = tok_data.get("model", {}).get("vocab")
+                    if isinstance(raw_vocab, dict) and "[CLS]" in raw_vocab:
+                        self.vocab = raw_vocab
+                        self.wordpiece_active = True
+                    elif isinstance(raw_vocab, list) and len(raw_vocab) > 0:
+                        self.vocab = {
+                            entry[0]: idx
+                            for idx, entry in enumerate(raw_vocab)
+                            if isinstance(entry, list) and len(entry) >= 1 and isinstance(entry[0], str)
+                        }
+                        if "[CLS]" in self.vocab and "[SEP]" in self.vocab:
+                            self.unigram_mode = True
+                            self.wordpiece_active = True
+                except Exception as exc:
+                    print(f"[AI NLP Collusion Worker] Tokenizer load warning: {exc}")
         if ort is not None and os.path.isfile(model_path) and os.path.getsize(model_path) > 1024:
             try:
                 opts = ort.SessionOptions()
@@ -56,10 +86,54 @@ class DeBERTaCollusionDetector:
                 opts.inter_op_num_threads = 1
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+                outs = self.session.get_outputs()
+                if outs and len(outs[0].shape) >= 1 and isinstance(outs[0].shape[-1], int):
+                    self.embedding_dim = int(outs[0].shape[-1])
             except Exception as exc:
                 print(f"[AI NLP Collusion Worker] ONNX load warning: {exc}")
 
     def _wordpiece_tokenize(self, text, max_len=128):
+        if self.hf_tokenizer is not None:
+            enc = self.hf_tokenizer.encode(text)
+            return enc.ids[:max_len]
+
+        if self.vocab and self.unigram_mode:
+            cls_id = self.vocab.get("[CLS]", 1)
+            sep_id = self.vocab.get("[SEP]", 2)
+            unk_id = self.vocab.get("[UNK]", 3)
+            sp_prefix = "\u2581"
+            tokens = [cls_id]
+            for word in re.findall(r"\S+", text.strip()):
+                if len(tokens) >= max_len - 1:
+                    break
+                piece = sp_prefix + word
+                if piece in self.vocab:
+                    tokens.append(self.vocab[piece])
+                    continue
+                start = 0
+                sub_tokens = []
+                while start < len(piece):
+                    end = len(piece)
+                    matched = None
+                    while start < end:
+                        sub = piece[start:end]
+                        if sub in self.vocab:
+                            matched = self.vocab[sub]
+                            break
+                        end -= 1
+                    if matched is None:
+                        sub_tokens.append(unk_id)
+                        start += 1
+                    else:
+                        sub_tokens.append(matched)
+                        start = end
+                for tid in sub_tokens:
+                    if len(tokens) >= max_len - 1:
+                        break
+                    tokens.append(tid)
+            tokens.append(sep_id)
+            return tokens
+
         if self.vocab:
             cls_id = self.vocab.get("[CLS]", 101)
             sep_id = self.vocab.get("[SEP]", 102)
@@ -122,19 +196,23 @@ class DeBERTaCollusionDetector:
         attention_mask = np.ones_like(input_ids, dtype=np.int64)
         token_type_ids = np.zeros_like(input_ids, dtype=np.int64)
         try:
-            hidden = self.session.run(
-                None,
-                {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "token_type_ids": token_type_ids,
-                },
-            )[0]
-            mask = attention_mask[..., None].astype(np.float32)
-            pooled = (hidden * mask).sum(axis=1) / np.clip(mask.sum(axis=1), 1e-9, None)
-            vec = pooled[0]
+            feed = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            input_names = {inp.name for inp in self.session.get_inputs()}
+            if "token_type_ids" in input_names:
+                feed["token_type_ids"] = token_type_ids
+            hidden = self.session.run(None, feed)[0]
+            if hidden.ndim == 3:
+                mask = attention_mask[..., None].astype(np.float32)
+                pooled = (hidden * mask).sum(axis=1) / np.clip(mask.sum(axis=1), 1e-9, None)
+                vec = pooled[0]
+            else:
+                vec = hidden[0]
             norm = float(np.linalg.norm(vec))
             emb = vec / (norm + 1e-9)
+            self.embedding_dim = int(emb.shape[0])
             with self._emb_lock:
                 self._emb_cache[cache_key] = emb
                 if len(self._emb_cache) > 512:
@@ -180,6 +258,7 @@ class DeBERTaCollusionDetector:
         examinee_ids = list(submissions.keys())
         n = len(examinee_ids)
         embeddings = [self._encode_onnx(submissions[eid]) for eid in examinee_ids]
+        emb_dim = next((int(e.shape[0]) for e in embeddings if e is not None and hasattr(e, "shape")), self.embedding_dim)
         matrix = []
         flagged_pairs = []
 
@@ -196,7 +275,7 @@ class DeBERTaCollusionDetector:
                     sim = 1.0
                 else:
                     sim = self.compute_embedding_similarity(t1, t2, embeddings[i], embeddings[j])
-                    if j > i and sim >= self.collusion_threshold:
+                    if j > i and sim > self.collusion_threshold:
                         flagged_pairs.append({
                             "examinee_a": id1,
                             "examinee_b": id2,
@@ -214,6 +293,7 @@ class DeBERTaCollusionDetector:
             "question_id": question_id,
             "examinee_count": n,
             "examinee_ids": examinee_ids,
+            "embedding_dim": emb_dim,
             "onnx_active": self.session is not None,
             "tokenizer_active": self.wordpiece_active,
             "similarity_matrix": matrix,
@@ -259,7 +339,7 @@ def forward_collusion_to_fusion(pair):
         }
         if producer:
             try:
-                producer.send("exam.submissions", value=json.dumps(anomaly).encode("utf-8"))
+                producer.send("exam.anomalies", value=json.dumps(anomaly).encode("utf-8"))
             except Exception:
                 pass
         try:
@@ -270,6 +350,42 @@ def forward_collusion_to_fusion(pair):
                 pass
         except Exception:
             pass
+
+
+def start_kafka_consumer(topic="exam.submissions"):
+    def _consume_loop():
+        try:
+            brokers = os.environ.get("KAFKA_BROKERS", "127.0.0.1:9092").split(",")
+            host, _, port_str = brokers[0].partition(":")
+            with socket.create_connection((host, int(port_str or 9092)), timeout=0.25):
+                pass
+            from kafka import KafkaConsumer
+            consumer = KafkaConsumer(
+                topic,
+                bootstrap_servers=brokers,
+                group_id="proctorguard-nlp-worker",
+                auto_offset_reset="latest",
+                value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+            )
+            print(f"[AI NLP Collusion Worker] Kafka consumer subscribed to '{topic}'")
+            for msg in consumer:
+                payload = msg.value
+                if not isinstance(payload, dict) or "event_type" in payload:
+                    continue
+                submissions = payload.get("submissions")
+                if not isinstance(submissions, dict) or len(submissions) < 2:
+                    continue
+                res = detector.analyze_cross_examinee_submissions(
+                    question_id=payload.get("question_id", "Q-GENERAL"),
+                    submissions=submissions,
+                )
+                for pair in res.get("flagged_collusion_pairs", []):
+                    forward_collusion_to_fusion(pair)
+        except Exception:
+            pass
+
+    threading.Thread(target=_consume_loop, daemon=True).start()
+
 
 class NLPHTTPHandler(BaseHTTPRequestHandler):
     def _send_cors(self):
@@ -335,6 +451,7 @@ class NLPHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 def run_server(port=8084):
+    start_kafka_consumer("exam.submissions")
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer(('0.0.0.0', port), NLPHTTPHandler)
     server.daemon_threads = True

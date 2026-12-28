@@ -48,16 +48,16 @@ export function analyzeAudioSpectrum(fftBins: number[], enrolledPitchHz: number)
   const avg = sum / (fftBins.length || 1);
   const isSpeech = avg > 12;
 
-  // Whisper ratio (bins 2-8 ratio vs high bins)
+  // Whisper ratio (bins 2-8 ratio vs total bins, epsilon = 1e-7)
   const lowBinsEnergy = fftBins.slice(2, 8).reduce((a, b) => a + b, 0);
-  const whisperRatio = lowBinsEnergy / (sum + 1e-5);
+  const whisperRatio = lowBinsEnergy / (sum + 1e-7);
   const isWhisper = isSpeech && whisperRatio > 0.65 && avg < 30;
 
   // Pitch calculation
   const maxIdx = fftBins.indexOf(Math.max(...fftBins));
   const detectedPitchHz = Math.round(maxIdx * 45 + 90);
   const pitchDelta = Math.abs(detectedPitchHz - enrolledPitchHz);
-  const isSecondSpeaker = isSpeech && !isWhisper && pitchDelta > 75;
+  const isSecondSpeaker = isSpeech && !isWhisper && pitchDelta > 80;
 
   return { isSpeech, isWhisper, isSecondSpeaker, detectedPitchHz };
 }

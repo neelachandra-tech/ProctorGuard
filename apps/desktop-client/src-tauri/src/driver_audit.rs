@@ -37,6 +37,7 @@ const BLACKLISTED_VIRTUAL_KEYWORDS: &[&str] = &[
     "droidcam",
     "e2esoft",
     "vbaudio",
+    "vb-audio",
     "voicemeeter",
     "virtual audio cable",
     "screencapture",
@@ -118,53 +119,54 @@ fn enumerate_os_peripherals() -> Vec<PeripheralDevice> {
 }
 
 pub fn audit_pnp_peripherals() -> AuditReport {
+    #[cfg(not(target_os = "windows"))]
+    let devices = enumerate_os_peripherals();
+    #[cfg(target_os = "windows")]
     let mut devices = enumerate_os_peripherals();
-    if devices.is_empty() {
-        devices.push(PeripheralDevice {
-            name: "Integrated HD Webcam (Realtek Semiconductor)".into(),
-            category: "Camera".into(),
-            is_virtual: false,
-            driver_vendor: "Realtek Corp".into(),
-            hardware_id: "USB\\VID_0BDA&PID_58B0&REV_0001".into(),
-        });
-        devices.push(PeripheralDevice {
-            name: "Realtek High Definition Audio Array".into(),
-            category: "Microphone".into(),
-            is_virtual: false,
-            driver_vendor: "Realtek Semiconductor".into(),
-            hardware_id: "HDAUDIO\\FUNC_01&VEN_10EC&DEV_0256".into(),
-        });
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        return AuditReport {
+            total_devices_scanned: 0,
+            virtual_devices_flagged: 0,
+            has_blacklisted_drivers: false,
+            devices,
+            status: "NON_WINDOWS_HOST".to_string(),
+        };
     }
 
-    // Check environment for virtual driver artifacts
-    let mut virtual_count = 0;
-    let mut has_blacklisted = false;
+    #[cfg(target_os = "windows")]
+    {
+        let mut virtual_count = 0;
+        let mut has_blacklisted = false;
 
-    for dev in &mut devices {
-        let name_lower = dev.name.to_lowercase();
-        let vendor_lower = dev.driver_vendor.to_lowercase();
+        for dev in &mut devices {
+            let name_lower = dev.name.to_lowercase();
+            let vendor_lower = dev.driver_vendor.to_lowercase();
+            let hwid_lower = dev.hardware_id.to_lowercase();
 
-        for kw in BLACKLISTED_VIRTUAL_KEYWORDS {
-            if name_lower.contains(kw) || vendor_lower.contains(kw) {
-                dev.is_virtual = true;
-                virtual_count += 1;
-                has_blacklisted = true;
-                break;
+            for kw in BLACKLISTED_VIRTUAL_KEYWORDS {
+                if name_lower.contains(kw) || vendor_lower.contains(kw) || hwid_lower.contains(kw) {
+                    dev.is_virtual = true;
+                    virtual_count += 1;
+                    has_blacklisted = true;
+                    break;
+                }
             }
         }
-    }
 
-    let status = if has_blacklisted {
-        "REJECTED_VIRTUAL_DRIVER_DETECTED".to_string()
-    } else {
-        "PASSED_GENUINE_HARDWARE_VERIFIED".to_string()
-    };
+        let status = if has_blacklisted {
+            "REJECTED_VIRTUAL_DRIVER_DETECTED".to_string()
+        } else {
+            "PASSED_GENUINE_HARDWARE_VERIFIED".to_string()
+        };
 
-    AuditReport {
-        total_devices_scanned: devices.len(),
-        virtual_devices_flagged: virtual_count,
-        has_blacklisted_drivers: has_blacklisted,
-        devices,
-        status,
+        AuditReport {
+            total_devices_scanned: devices.len(),
+            virtual_devices_flagged: virtual_count,
+            has_blacklisted_drivers: has_blacklisted,
+            devices,
+            status,
+        }
     }
 }

@@ -43,7 +43,7 @@ export interface ViolationEvent {
   examineeName: string;
   timestampMs: number;
   formattedTime: string;
-  type: 'GAZE_STRAY' | 'AUDIO_WHISPER' | 'SECOND_SPEAKER' | 'FACE_MISSING' | 'FACE_MISMATCH' | 'MULTIPLE_FACES' | 'KEY_ANOMALY' | 'KEYBOARD_ANOMALY' | 'COLLUSION_PAIR' | 'COLLUSION_MATCH';
+  type: 'GAZE_STRAY' | 'AUDIO_WHISPER' | 'SECOND_SPEAKER' | 'FACE_MISSING' | 'FACE_MISMATCH' | 'MULTIPLE_FACES' | 'KEY_ANOMALY' | 'KEYBOARD_ANOMALY' | 'COLLUSION_PAIR' | 'COLLUSION_MATCH' | 'VM_DETECTED' | 'PROCESS_BLACKLISTED';
   severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   description: string;
   metrics: {

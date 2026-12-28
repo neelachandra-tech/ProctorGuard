@@ -219,9 +219,10 @@ export const BiometricEnrollment: React.FC<BiometricEnrollmentProps> = ({ profil
           const res = await postAudioChunk({
             examineeId: profile.id,
             chunkId: 1,
-            fftSpectrum: normalized,
+            fftSpectrum: [],
             enrolledPitchHz: 140.0,
             audioSamples: pcmChunksRef.current.slice(0, 4096),
+            sampleRate: 16000,
           });
 
           if (!res) {

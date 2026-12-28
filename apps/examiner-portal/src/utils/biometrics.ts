@@ -10,7 +10,7 @@ export function evaluateKeystrokeDynamics(
 
   const rawScore = dwellDiff * 0.6 + flightDiff * 0.4;
   const score = Math.min(1.0, Math.max(0.0, rawScore));
-  const isAnomaly = score > 0.45;
+  const isAnomaly = score > 0.65;
 
   return { score, isAnomaly };
 }

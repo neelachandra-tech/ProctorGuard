@@ -1,7 +1,7 @@
 """
 ProctorGuard AI Audio Worker
-Silero VAD (Speech Filter) + PyAnnote.audio (Speaker Diarization & Whisper Detector)
-Kafka Topic: exam.audio -> Anomaly Output: fusion-engine API
+Silero VAD ONNX + 1024-pt FFT [200, 800] Hz Whisper Ratio (eps=1e-7) + Autocorrelation Pitch Estimator
+Kafka Topic: exam.audio -> Anomaly Output: exam.anomalies / fusion-engine API
 """
 
 import os
@@ -25,7 +25,7 @@ except Exception:
 
 class AudioProcessor:
     def __init__(self):
-        print("[AI Audio Worker] Loading Silero VAD v4 ONNX & PyAnnote.audio 3.1 Diarization Pipeline...")
+        print("[AI Audio Worker] Loading Silero VAD ONNX, 1024-pt FFT whisper analyzer & autocorrelation F0 pitch estimator...")
         self.speech_energy_threshold = 0.15
         self.whisper_band_ratio_threshold = 0.65
         self.speaker_similarity_threshold = 0.70
@@ -87,18 +87,39 @@ class AudioProcessor:
             return None
         return round(float(sample_rate / best_lag), 1)
 
-    def analyze_audio_chunk(self, examinee_id, chunk_id, audio_fft_spectrum, enrolled_pitch_freq, audio_samples=None):
+    def compute_whisper_band_ratio_pcm(self, audio_samples, sample_rate=16000):
+        """Compute 1024-point FFT [200, 800] Hz to total energy ratio with epsilon = 1e-7."""
+        if not audio_samples or np is None:
+            return None, None
+        pcm = np.asarray(audio_samples, dtype=np.float32).flatten()
+        if pcm.size == 0:
+            return None, None
+        if pcm.size < 1024:
+            pcm_1024 = np.pad(pcm, (0, 1024 - pcm.size))
+        else:
+            pcm_1024 = pcm[:1024]
+        spectrum = np.fft.rfft(pcm_1024, n=1024)
+        power = np.abs(spectrum) ** 2
+        freqs = np.fft.rfftfreq(1024, d=1.0 / sample_rate)
+        low_mask = (freqs >= 200.0) & (freqs <= 800.0)
+        e_low = float(np.sum(power[low_mask]))
+        e_total = float(np.sum(power))
+        ratio = e_low / (e_total + 1e-7)
+        mag = np.abs(spectrum)
+        normalized_64 = (mag[:64] / (float(np.max(mag)) + 1e-7)).tolist()
+        return ratio, normalized_64
+
+    def analyze_audio_chunk(self, examinee_id, chunk_id, audio_fft_spectrum, enrolled_pitch_freq, audio_samples=None, sample_rate=16000):
         vad_probability = self.run_silero_vad_onnx(audio_samples)
-        pcm_pitch = self.estimate_pitch_hz_pcm(audio_samples)
+        pcm_pitch = self.estimate_pitch_hz_pcm(audio_samples, sample_rate=sample_rate)
+        pcm_whisper_ratio = None
         if not audio_fft_spectrum and audio_samples and np is not None:
-            pcm = np.asarray(audio_samples, dtype=np.float32)
-            mag = np.abs(np.fft.rfft(pcm[:1024]))
-            audio_fft_spectrum = (mag[:64] / (np.max(mag) + 1e-6)).tolist()
+            pcm_whisper_ratio, audio_fft_spectrum = self.compute_whisper_band_ratio_pcm(audio_samples, sample_rate=sample_rate)
         if not audio_fft_spectrum:
             audio_fft_spectrum = [0.05] * 64
 
         total_energy = sum(audio_fft_spectrum)
-        
+
         # 1. Silero VAD Speech Detection (neural ONNX probability if PCM provided, else spectral energy)
         speech_detected = (
             vad_probability >= self.vad_prob_threshold
@@ -106,10 +127,14 @@ class AudioProcessor:
             else total_energy > self.speech_energy_threshold
         )
 
-        # 2. Whisper Frequency Band Analysis (200Hz - 800Hz low amplitude ratio)
-        low_band_energy = sum(audio_fft_spectrum[2:10]) # ~200-800Hz
-        whisper_band_ratio = low_band_energy / (total_energy + 1e-9)
-        is_whispering = speech_detected and (whisper_band_ratio > self.whisper_band_ratio_threshold) and (total_energy < 0.40)
+        # 2. Whisper Frequency Band Analysis (200Hz - 800Hz / total energy, epsilon = 1e-7)
+        if pcm_whisper_ratio is not None:
+            whisper_band_ratio = pcm_whisper_ratio
+            is_whispering = speech_detected and (whisper_band_ratio > self.whisper_band_ratio_threshold)
+        else:
+            low_band_energy = sum(audio_fft_spectrum[2:10])
+            whisper_band_ratio = low_band_energy / (total_energy + 1e-7)
+            is_whispering = speech_detected and (whisper_band_ratio > self.whisper_band_ratio_threshold) and (total_energy < 0.40)
 
         # 3. Speaker Diarization / Voiceprint Pitch Shift (real PCM autocorrelation if voiced, else FFT peak)
         if pcm_pitch is not None:
@@ -117,7 +142,7 @@ class AudioProcessor:
         else:
             max_bin_idx = audio_fft_spectrum.index(max(audio_fft_spectrum))
             estimated_pitch = max_bin_idx * 50.0 # ~Hz approximation
-        
+
         pitch_diff = abs(estimated_pitch - enrolled_pitch_freq)
         second_speaker_detected = speech_detected and not is_whispering and (pitch_diff > 80.0)
 
@@ -147,6 +172,7 @@ class AudioProcessor:
             "chunk_id": chunk_id,
             "speech_detected": speech_detected,
             "vad_probability": vad_probability,
+            "whisper_band_ratio": round(whisper_band_ratio, 4),
             "onnx_active": self.session is not None,
             "is_whispering": is_whispering,
             "second_speaker_detected": second_speaker_detected,
@@ -183,7 +209,7 @@ def forward_anomaly_to_fusion(anomaly):
     producer = _get_kafka_producer()
     if producer:
         try:
-            producer.send("exam.audio", value=json.dumps(anomaly).encode("utf-8"))
+            producer.send("exam.anomalies", value=json.dumps(anomaly).encode("utf-8"))
         except Exception:
             pass
     try:
@@ -195,6 +221,43 @@ def forward_anomaly_to_fusion(anomaly):
             pass
     except Exception:
         pass
+
+
+def start_kafka_consumer(topic="exam.audio"):
+    def _consume_loop():
+        try:
+            brokers = os.environ.get("KAFKA_BROKERS", "127.0.0.1:9092").split(",")
+            host, _, port_str = brokers[0].partition(":")
+            with socket.create_connection((host, int(port_str or 9092)), timeout=0.25):
+                pass
+            from kafka import KafkaConsumer
+            consumer = KafkaConsumer(
+                topic,
+                bootstrap_servers=brokers,
+                group_id="proctorguard-audio-worker",
+                auto_offset_reset="latest",
+                value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+            )
+            print(f"[AI Audio Worker] Kafka consumer subscribed to '{topic}'")
+            for msg in consumer:
+                payload = msg.value
+                if not isinstance(payload, dict) or "event_type" in payload:
+                    continue
+                res = processor.analyze_audio_chunk(
+                    examinee_id=payload.get("examinee_id", "EX-9042"),
+                    chunk_id=payload.get("chunk_id", 1),
+                    audio_fft_spectrum=payload.get("audio_fft_spectrum", []),
+                    enrolled_pitch_freq=payload.get("enrolled_pitch_freq", 140.0),
+                    audio_samples=payload.get("audio_samples"),
+                    sample_rate=payload.get("sample_rate", 16000),
+                )
+                for a in res.get("anomalies", []):
+                    forward_anomaly_to_fusion(a)
+        except Exception:
+            pass
+
+    threading.Thread(target=_consume_loop, daemon=True).start()
+
 
 class AudioHTTPHandler(BaseHTTPRequestHandler):
     def _send_cors(self):
@@ -233,7 +296,8 @@ class AudioHTTPHandler(BaseHTTPRequestHandler):
                     chunk_id=payload.get('chunk_id', 1),
                     audio_fft_spectrum=payload.get('audio_fft_spectrum', []),
                     enrolled_pitch_freq=payload.get('enrolled_pitch_freq', 140.0),
-                    audio_samples=payload.get('audio_samples')
+                    audio_samples=payload.get('audio_samples'),
+                    sample_rate=payload.get('sample_rate', 16000),
                 )
                 for a in res.get('anomalies', []):
                     threading.Thread(target=forward_anomaly_to_fusion, args=(a,), daemon=True).start()
@@ -262,6 +326,7 @@ class AudioHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 def run_server(port=8083):
+    start_kafka_consumer("exam.audio")
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer(('0.0.0.0', port), AudioHTTPHandler)
     server.daemon_threads = True

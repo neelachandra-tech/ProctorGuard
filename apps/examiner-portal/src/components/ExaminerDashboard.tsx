@@ -18,6 +18,7 @@ import {
   createExam,
   ExamItem,
   fetchAppeals,
+  fetchArchivedBundles,
   fetchEvidenceBundleFromBackend,
   fetchExams,
   fetchExamSubmissions,
@@ -46,6 +47,7 @@ export const ExaminerDashboard: React.FC = () => {
   const [isLiveConnected, setIsLiveConnected] = useState(false);
 
   const [activeBundle, setActiveBundle] = useState<EvidenceBundle | null>(null);
+  const [archivedBundleCount, setArchivedBundleCount] = useState<number>(0);
   const [viewMode, setViewMode] = useState<'GRID' | 'COLLUSION_GRAPH' | 'EXAMS' | 'APPEALS'>('GRID');
 
   // NLP Collusion State
@@ -132,11 +134,13 @@ export const ExaminerDashboard: React.FC = () => {
   });
 
   const inspectBundle = async (sessionId: string) => {
-    const [liveBundle, roomTok] = await Promise.all([
+    const [liveBundle, roomTok, archived] = await Promise.all([
       fetchEvidenceBundleFromBackend(sessionId),
       fetchLiveKitTokenForRoom(sessionId),
+      fetchArchivedBundles(sessionId),
     ]);
     if (roomTok) setLivekitToken(roomTok);
+    setArchivedBundleCount(archived.length);
     if (liveBundle) {
       setActiveBundle(liveBundle);
     }
@@ -570,6 +574,7 @@ export const ExaminerDashboard: React.FC = () => {
           bundle={activeBundle}
           livekitToken={livekitToken}
           examinerId={proctorUser.id}
+          archivedBundleCount={archivedBundleCount}
           onClose={() => setActiveBundle(null)}
         />
       )}

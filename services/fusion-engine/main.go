@@ -25,7 +25,7 @@ type AnomalyEvent struct {
 	ExamineeID   string  `json:"examinee_id"`
 	ExamineeName string  `json:"examinee_name,omitempty"`
 	Course       string  `json:"course,omitempty"`
-	EventType    string  `json:"event_type"` // FACE_MISSING, FACE_MISMATCH, MULTIPLE_FACES, GAZE_STRAY, AUDIO_WHISPER, SECOND_SPEAKER, KEY_ANOMALY, COLLUSION_PAIR
+	EventType    string  `json:"event_type"` // FACE_MISSING, FACE_MISMATCH, MULTIPLE_FACES, GAZE_STRAY, AUDIO_WHISPER, SECOND_SPEAKER, KEY_ANOMALY, COLLUSION_PAIR, VM_DETECTED, PROCESS_BLACKLISTED
 	Weight       float64 `json:"weight"`
 	Description  string  `json:"description,omitempty"`
 	TimestampMs  int64   `json:"timestamp_ms"`
@@ -73,16 +73,18 @@ type EvidenceBundle struct {
 }
 
 type FusionEngine struct {
-	mu             sync.RWMutex
-	decayLambda    float64 // Temporal decay factor: 0.00005 per ms (half-life ~13.8s)
-	activeStates   map[string]*AnomalyState
-	subscribers    map[chan *AnomalyState]bool
-	redisAddr      string
-	minioEndpoint  string
-	minioAccessKey string
-	minioSecretKey string
-	minioBucket    string
-	timescaleCfg   timescaleConfig
+	mu               sync.RWMutex
+	decayLambda      float64 // Temporal decay factor: 0.00005 per ms (half-life ~13.86s)
+	activeStates     map[string]*AnomalyState
+	archivedBundles  map[string][]*EvidenceBundle
+	lastAutoBundleMs map[string]int64
+	subscribers      map[chan *AnomalyState]bool
+	redisAddr        string
+	minioEndpoint    string
+	minioAccessKey   string
+	minioSecretKey   string
+	minioBucket      string
+	timescaleCfg     timescaleConfig
 }
 
 func resolveRedisAddr() string {
@@ -398,15 +400,17 @@ func (fe *FusionEngine) hydrateFromTimescale() {
 
 func NewFusionEngine() *FusionEngine {
 	fe := &FusionEngine{
-		decayLambda:    0.00005,
-		activeStates:   make(map[string]*AnomalyState),
-		subscribers:    make(map[chan *AnomalyState]bool),
-		redisAddr:      resolveRedisAddr(),
-		minioEndpoint:  envOrDefault("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
-		minioAccessKey: envOrDefault("MINIO_ACCESS_KEY", "minio_admin"),
-		minioSecretKey: envOrDefault("MINIO_SECRET_KEY", "minio_secure_pass"),
-		minioBucket:    envOrDefault("MINIO_BUCKET", "proctorguard-evidence"),
-		timescaleCfg:   resolveTimescaleConfig(),
+		decayLambda:      0.00005,
+		activeStates:     make(map[string]*AnomalyState),
+		archivedBundles:  make(map[string][]*EvidenceBundle),
+		lastAutoBundleMs: make(map[string]int64),
+		subscribers:      make(map[chan *AnomalyState]bool),
+		redisAddr:        resolveRedisAddr(),
+		minioEndpoint:    envOrDefault("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
+		minioAccessKey:   envOrDefault("MINIO_ACCESS_KEY", "minio_admin"),
+		minioSecretKey:   envOrDefault("MINIO_SECRET_KEY", "minio_secure_pass"),
+		minioBucket:      envOrDefault("MINIO_BUCKET", "proctorguard-evidence"),
+		timescaleCfg:     resolveTimescaleConfig(),
 	}
 
 	fe.hydrateFromTimescale()
@@ -556,7 +560,7 @@ func (fe *FusionEngine) IngestEvent(event AnomalyEvent) *AnomalyState {
 	}
 
 	// Normalize risk score to 0.0 - 1.0 (clamped) with beta = 3.0
-	state.RiskScore = math.Min(1.0, math.Round((cumulativeRisk/3.0)*100)/100)
+	state.RiskScore = math.Min(1.0, math.Round((cumulativeRisk/3.0)*10000)/10000)
 	state.LastUpdateMs = now
 
 	if state.RiskScore >= 0.70 {
@@ -569,45 +573,81 @@ func (fe *FusionEngine) IngestEvent(event AnomalyEvent) *AnomalyState {
 
 	snapshot := cloneState(state)
 
+	var autoBundle *EvidenceBundle
+	if snapshot.ThreatStatus == "CRITICAL" {
+		if fe.lastAutoBundleMs == nil {
+			fe.lastAutoBundleMs = make(map[string]int64)
+		}
+		if now-fe.lastAutoBundleMs[snapshot.SessionID] >= 10000 {
+			fe.lastAutoBundleMs[snapshot.SessionID] = now
+			autoBundle = buildEvidenceBundle(snapshot, now)
+			fe.recordArchivedBundleLocked(autoBundle)
+		}
+	}
+
 	// Broadcast snapshot to SSE listeners asynchronously
 	fe.broadcastLocked(snapshot)
 	fe.persistSnapshotAsync(snapshot)
 	fe.persistEventToTimescaleAsync(event, snapshot.RiskScore, snapshot.ThreatStatus)
+	if autoBundle != nil {
+		fe.archiveBundleToMinio(autoBundle)
+		fe.persistBundleToTimescaleAsync(autoBundle)
+	}
 
 	return snapshot
 }
 
-func (fe *FusionEngine) GenerateEvidenceBundle(sessionID string) (*EvidenceBundle, error) {
-	fe.mu.RLock()
-	defer fe.mu.RUnlock()
+func (fe *FusionEngine) recordArchivedBundleLocked(bundle *EvidenceBundle) {
+	if bundle == nil {
+		return
+	}
+	if fe.archivedBundles == nil {
+		fe.archivedBundles = make(map[string][]*EvidenceBundle)
+	}
+	list := append(fe.archivedBundles[bundle.SessionID], bundle)
+	if len(list) > 25 {
+		list = list[len(list)-25:]
+	}
+	fe.archivedBundles[bundle.SessionID] = list
+}
 
+func buildEvidenceBundle(snapshot *AnomalyState, nowMs int64) *EvidenceBundle {
+	bundleID := fmt.Sprintf("EVD-%s-%d", snapshot.SessionID, nowMs%100000)
+	bundle := &EvidenceBundle{
+		BundleID:         bundleID,
+		SessionID:        snapshot.SessionID,
+		ExamineeID:       snapshot.ExamineeID,
+		ExamineeName:     snapshot.ExamineeName,
+		RiskScore:        snapshot.RiskScore,
+		ThreatStatus:     snapshot.ThreatStatus,
+		GeneratedAtMs:    nowMs,
+		TotalEvents:      len(snapshot.Events),
+		ObjectStorageKey: fmt.Sprintf("bundles/%s.json", bundleID),
+		Events:           snapshot.Events,
+		Interventions:    snapshot.Interventions,
+	}
+	canonicalBytes, err := json.Marshal(bundle)
+	if err != nil {
+		canonicalBytes = []byte(fmt.Sprintf("%s:%s:%.4f:%d:%d", snapshot.SessionID, snapshot.ExamineeID, snapshot.RiskScore, len(snapshot.Events), nowMs))
+	}
+	sum := sha256.Sum256(canonicalBytes)
+	bundle.IntegrityHashSHA256 = hex.EncodeToString(sum[:])
+	return bundle
+}
+
+func (fe *FusionEngine) GenerateEvidenceBundle(sessionID string) (*EvidenceBundle, error) {
+	fe.mu.Lock()
 	state, exists := fe.activeStates[sessionID]
 	if !exists {
+		fe.mu.Unlock()
 		return nil, fmt.Errorf("session not found")
 	}
 
 	snapshot := cloneState(state)
 	now := time.Now().UnixMilli()
-	rawString := fmt.Sprintf("%s:%s:%.4f:%d:%d", snapshot.SessionID, snapshot.ExamineeID, snapshot.RiskScore, len(snapshot.Events), now)
-	hasher := sha256.New()
-	hasher.Write([]byte(rawString))
-	hashHex := hex.EncodeToString(hasher.Sum(nil))
-
-	bundleID := fmt.Sprintf("EVD-%s-%d", snapshot.SessionID, now%100000)
-	bundle := &EvidenceBundle{
-		BundleID:            bundleID,
-		SessionID:           snapshot.SessionID,
-		ExamineeID:          snapshot.ExamineeID,
-		ExamineeName:        snapshot.ExamineeName,
-		IntegrityHashSHA256: hashHex,
-		RiskScore:           snapshot.RiskScore,
-		ThreatStatus:        snapshot.ThreatStatus,
-		GeneratedAtMs:       now,
-		TotalEvents:         len(snapshot.Events),
-		ObjectStorageKey:    fmt.Sprintf("bundles/%s.json", bundleID),
-		Events:              snapshot.Events,
-		Interventions:       snapshot.Interventions,
-	}
+	bundle := buildEvidenceBundle(snapshot, now)
+	fe.recordArchivedBundleLocked(bundle)
+	fe.mu.Unlock()
 
 	fe.archiveBundleToMinio(bundle)
 	fe.persistBundleToTimescaleAsync(bundle)
@@ -851,6 +891,61 @@ func (fe *FusionEngine) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (fe *FusionEngine) handleBundles(w http.ResponseWriter, r *http.Request) {
+	enableCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	sessionID := r.URL.Query().Get("session_id")
+
+	fe.mu.RLock()
+	bundles := make([]*EvidenceBundle, 0)
+	if sessionID != "" {
+		bundles = append(bundles, fe.archivedBundles[sessionID]...)
+	} else {
+		for _, list := range fe.archivedBundles {
+			bundles = append(bundles, list...)
+		}
+	}
+	fe.mu.RUnlock()
+
+	if len(bundles) == 0 && fe.timescaleCfg.Addr != "" {
+		query := "SELECT bundle_id, session_id, examinee_id, integrity_hash_sha256, risk_score, threat_status, total_events, COALESCE(minio_object_key,''), CAST(EXTRACT(EPOCH FROM generated_at)*1000 AS BIGINT) FROM evidence_bundles"
+		if sessionID != "" {
+			query += " WHERE session_id = " + pgEscapeLiteral(sessionID)
+		}
+		query += " ORDER BY generated_at DESC LIMIT 100;"
+		if rows, err := timescaleQuery(fe.timescaleCfg, query); err == nil {
+			for _, row := range rows {
+				if len(row) < 9 {
+					continue
+				}
+				rs, _ := strconv.ParseFloat(row[4], 64)
+				tot, _ := strconv.Atoi(row[6])
+				genMs, _ := strconv.ParseInt(row[8], 10, 64)
+				bundles = append(bundles, &EvidenceBundle{
+					BundleID:            row[0],
+					SessionID:           row[1],
+					ExamineeID:          row[2],
+					IntegrityHashSHA256: row[3],
+					RiskScore:           rs,
+					ThreatStatus:        row[5],
+					TotalEvents:         tot,
+					ObjectStorageKey:    row[7],
+					GeneratedAtMs:       genMs,
+				})
+			}
+		}
+	}
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"bundles": bundles,
+		"total":   len(bundles),
+	})
+}
+
 func (fe *FusionEngine) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/fusion/session/register", fe.handleSessionRegister)
@@ -858,6 +953,7 @@ func (fe *FusionEngine) routes() *http.ServeMux {
 	mux.HandleFunc("/api/v1/fusion/state", fe.handleState)
 	mux.HandleFunc("/api/v1/fusion/states", fe.handleStates)
 	mux.HandleFunc("/api/v1/fusion/evidence", fe.handleEvidence)
+	mux.HandleFunc("/api/v1/fusion/bundles", fe.handleBundles)
 	mux.HandleFunc("/api/v1/fusion/intervene", fe.handleIntervene)
 	mux.HandleFunc("/api/v1/fusion/stream", fe.handleStream)
 	mux.HandleFunc("/healthz", fe.handleHealthz)

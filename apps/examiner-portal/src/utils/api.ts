@@ -108,60 +108,35 @@ export async function fetchFusionStates(): Promise<{ ok: boolean; states: Backen
 }
 
 function deriveVisualsFromBackendEvents(events: any[], examineeName: string, examineeId: string) {
-  const gazeEvents = events.filter((e) => e.event_type === 'GAZE_STRAY');
-  const audioEvents = events.filter((e) => e.event_type === 'AUDIO_WHISPER' || e.event_type === 'SECOND_SPEAKER');
-  const keyEvents = events.filter((e) => e.event_type === 'KEY_ANOMALY' || e.event_type === 'KEYBOARD_ANOMALY');
-
-  const gazeHeatmapData = [
-    { x: 50, y: 50, count: Math.max(10, 40 - gazeEvents.length * 6) },
-    ...(gazeEvents.length > 0
-      ? gazeEvents.slice(0, 4).map((_: any, i: number) => ({
-          x: i % 2 === 0 ? 82 : 24,
-          y: i % 2 === 0 ? 22 : 78,
-          count: 14 + i * 5,
-        }))
-      : []),
-  ];
-
-  const hasWhisper = audioEvents.some((e) => e.event_type === 'AUDIO_WHISPER');
-  const hasSecond = audioEvents.some((e) => e.event_type === 'SECOND_SPEAKER');
-  const audioSpectrumData = [
-    { freqHz: 125, dB: hasWhisper ? -18 : -32 },
-    { freqHz: 250, dB: hasWhisper ? -10 : -26 },
-    { freqHz: 500, dB: hasSecond ? -4 : hasWhisper ? -14 : -24 },
-    { freqHz: 1000, dB: hasSecond ? -8 : -30 },
-    { freqHz: 2000, dB: -34 },
-  ];
-
-  const keystrokeGraphPoints = [
-    { time: 1, dwellMs: 108, flightMs: 134, isAnomaly: false },
-    { time: 2, dwellMs: 112, flightMs: 139, isAnomaly: false },
-    {
-      time: 3,
-      dwellMs: keyEvents.length > 0 ? 215 : 106,
-      flightMs: keyEvents.length > 0 ? 260 : 131,
-      isAnomaly: keyEvents.length > 0,
-    },
-    { time: 4, dwellMs: 110, flightMs: 136, isAnomaly: false },
-  ];
-
   const collusionEvents = events.filter(
     (e) => e.event_type === 'COLLUSION_PAIR' || (typeof e.description === 'string' && e.description.includes('collusion'))
   );
-  const debertaMatches = collusionEvents.slice(0, 1).map((e) => ({
-    examineeAId: examineeId,
-    examineeAName: examineeName,
-    examineeBId: 'PEER-FLAGGED',
-    examineeBName: 'Matched Candidate',
-    questionId: 'Q-ESSAY',
-    questionTitle: 'Collusion Vector Alert',
-    similarityScore: 0.92,
-    snippetA: e.description,
-    snippetB: 'Cross-examinee semantic similarity exceeded 0.82 threshold.',
-    isCollusionFlagged: true,
-  }));
+  const debertaMatches = collusionEvents.slice(0, 1).map((e) => {
+    const desc = typeof e.description === 'string' ? e.description : '';
+    const pctMatch = desc.match(/(\d+(?:\.\d+)?)%\s*match/i);
+    const similarityScore = pctMatch ? Number((Number(pctMatch[1]) / 100).toFixed(4)) : 0;
+    const peerMatch = desc.match(/flagged with\s+([A-Z0-9-]+)/i);
+    return {
+      examineeAId: examineeId,
+      examineeAName: examineeName,
+      examineeBId: peerMatch ? peerMatch[1] : 'PEER-FLAGGED',
+      examineeBName: peerMatch ? peerMatch[1] : 'Matched Candidate',
+      questionId: 'Q-ESSAY',
+      questionTitle: 'Collusion Vector Alert',
+      similarityScore,
+      snippetA: desc,
+      snippetB: 'Cross-examinee semantic similarity exceeded 0.82 threshold.',
+      isCollusionFlagged: true,
+    };
+  });
 
-  return { gazeHeatmapData, audioSpectrumData, keystrokeGraphPoints, debertaMatches };
+  // Do not synthesize fabricated heatmap, audio spectrum, or keystroke waveforms when raw media/streams are not persisted.
+  return {
+    gazeHeatmapData: [] as { x: number; y: number; count: number }[],
+    audioSpectrumData: [] as { freqHz: number; dB: number }[],
+    keystrokeGraphPoints: [] as { time: number; dwellMs: number; flightMs: number; isAnomaly: boolean }[],
+    debertaMatches,
+  };
 }
 
 export async function fetchEvidenceBundleFromBackend(sessionId: string): Promise<EvidenceBundle | null> {
@@ -204,6 +179,32 @@ export async function fetchEvidenceBundleFromBackend(sessionId: string): Promise
     };
   } catch {
     return null;
+  }
+}
+
+export interface ArchivedBundleSummary {
+  bundle_id: string;
+  session_id: string;
+  examinee_id: string;
+  integrity_hash_sha256: string;
+  risk_score: number;
+  threat_status: 'CLEAR' | 'SUSPICIOUS' | 'CRITICAL';
+  total_events: number;
+  object_storage_key?: string;
+  generated_at_ms: number;
+}
+
+export async function fetchArchivedBundles(sessionId?: string): Promise<ArchivedBundleSummary[]> {
+  try {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    const res = await fetch(`${GATEWAY_URL}/api/v1/fusion/bundles${qs}`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return data.bundles || [];
+  } catch {
+    return [];
   }
 }
 

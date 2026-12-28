@@ -437,6 +437,7 @@ export async function postAudioChunk(params: {
   fftSpectrum: number[];
   enrolledPitchHz: number;
   audioSamples?: number[];
+  sampleRate?: number;
 }): Promise<AudioCheckResult | null> {
   try {
     const res = await fetch(`${GATEWAY_URL}/api/v1/ai/audio/process`, {
@@ -448,6 +449,7 @@ export async function postAudioChunk(params: {
         audio_fft_spectrum: params.fftSpectrum,
         enrolled_pitch_freq: params.enrolledPitchHz,
         audio_samples: params.audioSamples,
+        sample_rate: params.sampleRate,
       }),
     });
     if (!res.ok) return null;

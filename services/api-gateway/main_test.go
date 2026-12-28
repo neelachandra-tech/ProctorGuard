@@ -51,6 +51,15 @@ func TestRBAC_UnauthenticatedAndWrongRoleBlocked(t *testing.T) {
 	if rr2.Code != http.StatusForbidden {
 		t.Fatalf("Expected 403 Forbidden for EXAMINEE on /api/v1/sessions, got %d", rr2.Code)
 	}
+
+	// 3. Examinee token calling proctor-only /api/v1/fusion/bundles -> 403 Forbidden
+	req3, _ := http.NewRequest("GET", "/api/v1/fusion/bundles", nil)
+	req3.Header.Set("Authorization", "Bearer "+exTok)
+	rr3 := httptest.NewRecorder()
+	mux.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 Forbidden for EXAMINEE on /api/v1/fusion/bundles, got %d", rr3.Code)
+	}
 }
 
 func TestVerifySessionHandler_SuccessAndVMForbidden(t *testing.T) {

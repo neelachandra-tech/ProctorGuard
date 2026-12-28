@@ -185,3 +185,66 @@ func TestTimescaleEscapeAndPBKDF2(t *testing.T) {
 		t.Fatalf("Expected 32-byte derived key, got %d", len(dk))
 	}
 }
+
+func TestFusionEngine_AutoBundleOnCriticalAndContentHash(t *testing.T) {
+	putCh := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".json") {
+			putCh <- r.URL.Path
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	engine := NewFusionEngine()
+	engine.minioEndpoint = srv.URL
+	engine.redisAddr = ""
+	engine.timescaleCfg.Addr = ""
+
+	now := time.Now().UnixMilli()
+	engine.IngestEvent(AnomalyEvent{SessionID: "SESS-CRIT", ExamineeID: "EX-1", EventType: "FACE_MISMATCH", Weight: 0.85, TimestampMs: now})
+	engine.IngestEvent(AnomalyEvent{SessionID: "SESS-CRIT", ExamineeID: "EX-1", EventType: "MULTIPLE_FACES", Weight: 0.95, TimestampMs: now})
+	st := engine.IngestEvent(AnomalyEvent{SessionID: "SESS-CRIT", ExamineeID: "EX-1", EventType: "SECOND_SPEAKER", Weight: 0.90, TimestampMs: now})
+	if st.ThreatStatus != "CRITICAL" || st.RiskScore < 0.70 {
+		t.Fatalf("Expected CRITICAL risk >= 0.70, got %s (%.4f)", st.ThreatStatus, st.RiskScore)
+	}
+
+	select {
+	case path := <-putCh:
+		if !strings.Contains(path, "/bundles/EVD-SESS-CRIT-") {
+			t.Fatalf("Unexpected bundle upload path: %s", path)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Expected automatic MinIO EvidenceBundle PUT on CRITICAL risk")
+	}
+
+	req, _ := http.NewRequest("GET", "/api/v1/fusion/bundles?session_id=SESS-CRIT", nil)
+	rr := httptest.NewRecorder()
+	engine.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"total":1`) {
+		t.Fatalf("Expected 1 archived bundle for SESS-CRIT, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// Verify hash changes when event content changes at identical metadata/timestamp
+	snapA := &AnomalyState{
+		SessionID:    "SESS-H",
+		ExamineeID:   "EX-H",
+		ExamineeName: "Test",
+		Events:       []AnomalyEvent{{SessionID: "SESS-H", ExamineeID: "EX-H", EventType: "GAZE_STRAY", Weight: 0.45, Description: "left", TimestampMs: now}},
+		RiskScore:    0.15,
+		ThreatStatus: "CLEAR",
+	}
+	snapB := &AnomalyState{
+		SessionID:    "SESS-H",
+		ExamineeID:   "EX-H",
+		ExamineeName: "Test",
+		Events:       []AnomalyEvent{{SessionID: "SESS-H", ExamineeID: "EX-H", EventType: "AUDIO_WHISPER", Weight: 0.45, Description: "right", TimestampMs: now}},
+		RiskScore:    0.15,
+		ThreatStatus: "CLEAR",
+	}
+	bA := buildEvidenceBundle(snapA, now)
+	bB := buildEvidenceBundle(snapB, now)
+	if bA.IntegrityHashSHA256 == bB.IntegrityHashSHA256 {
+		t.Fatalf("Expected SHA-256 hash to depend on bundle event contents")
+	}
+}
