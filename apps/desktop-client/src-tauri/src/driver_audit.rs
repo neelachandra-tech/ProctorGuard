@@ -26,6 +26,7 @@ pub struct AuditReport {
     pub status: String,
 }
 
+#[cfg(target_os = "windows")]
 const BLACKLISTED_VIRTUAL_KEYWORDS: &[&str] = &[
     "obs virtual",
     "manycam",

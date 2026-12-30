@@ -116,6 +116,7 @@ def is_app_control_blocked(output):
         "os error 4551" in lowered
         or "application control policy" in lowered
         or "0x800711c7" in lowered
+        or "output path is not a writable directory" in lowered
     )
 
 
